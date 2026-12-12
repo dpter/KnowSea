@@ -1,0 +1,13 @@
+# Web 框架
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+
+# 配置与数据校验
+pydantic>=2.8.0
+pydantic-settings>=2.5.0
+python-dotenv>=1.0.1
+
+# 数据库：MySQL 8.4 + SQLAlchemy 2.x
+SQLAlchemy>=2.0.35
+pymysql>=1.1.0
+alembic>=1.13.0

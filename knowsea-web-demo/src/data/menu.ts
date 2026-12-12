@@ -1,0 +1,172 @@
+import {
+  DataBoard, Monitor, List as ListChecks, Clock, UploadFilled, Link, Refresh,
+  FolderOpened, Document, Files, Setting, DataAnalysis, Tickets, Cpu,
+  Lock, ChatDotRound, Connection, Grid, DocumentChecked, RefreshRight,
+  User, Key, HomeFilled, Search, Operation, Aim, Collection, Reading,
+  Bell, Folder, Promotion, InfoFilled, MagicStick, PieChart, Management as Server,
+  Download, EditPen, View, Delete, Plus, CircleCheck, WarningFilled,
+  Timer, Coin, Compass, Sort, Guide as Code, Menu as MenuIcon
+} from '@element-plus/icons-vue'
+
+export const iconMap: Record<string, any> = {
+  DataBoard, Monitor, ListChecks, Clock, UploadFilled, Link, Refresh,
+  FolderOpened, Document, Files, Setting, DataAnalysis, Tickets, Cpu,
+  Lock, ChatDotRound, Connection, Grid, DocumentChecked, RefreshRight,
+  User, Key, HomeFilled, Search, Operation, Aim, Collection, Reading,
+  Bell, Folder, Promotion, InfoFilled, MagicStick, PieChart, Server,
+  Download, EditPen, View, Delete, Plus, CircleCheck, WarningFilled,
+  Timer, Coin, Compass, Sort, Code, MenuIcon
+}
+
+export interface PageItem {
+  id: string
+  title: string
+  icon?: string
+  /** 特殊交互页面：chat / upload / retrieval */
+  view?: string
+}
+
+export interface MenuSub {
+  id: string
+  title: string
+  icon: string
+  pages: PageItem[]
+}
+
+export interface MenuGroup {
+  id: string
+  letter: string
+  title: string
+  children: MenuSub[]
+}
+
+export const menuGroups: MenuGroup[] = [
+  {
+    id: 'overview', letter: 'A', title: '概览',
+    children: [
+      { id: 'workbench', title: '工作台', icon: 'DataBoard', pages: [
+        { id: 'overview', title: '核心看板', icon: 'DataBoard' },
+        { id: 'tasks', title: '任务监控', icon: 'Monitor' },
+        { id: 'todos', title: '待办中心', icon: 'ListChecks' },
+        { id: 'activity', title: '实时动态', icon: 'Clock' },
+      ] },
+    ],
+  },
+  {
+    id: 'data', letter: 'B', title: '数据与知识',
+    children: [
+      { id: 'sources', title: '数据源接入', icon: 'UploadFilled', pages: [
+        { id: 'upload', title: '文件上传', icon: 'UploadFilled', view: 'upload' },
+        { id: 'connectors', title: '业务连接器', icon: 'Link' },
+        { id: 'sync', title: '同步任务', icon: 'Refresh' },
+      ] },
+      { id: 'knowledge', title: '知识库', icon: 'FolderOpened', pages: [
+        { id: 'list', title: '知识库列表', icon: 'FolderOpened' },
+        { id: 'documents', title: '文档管理', icon: 'Document' },
+        { id: 'chunks', title: '切片管理', icon: 'Files' },
+        { id: 'retrieval-config', title: '检索配置', icon: 'Setting', view: 'retrieval' },
+      ] },
+      { id: 'jobs', title: '处理任务', icon: 'Operation', pages: [
+        { id: 'pipeline', title: '管线监控', icon: 'Operation' },
+        { id: 'retry', title: '失败重试', icon: 'RefreshRight' },
+        { id: 'quality', title: '质量校验', icon: 'DataAnalysis' },
+      ] },
+    ],
+  },
+  {
+    id: 'model', letter: 'C', title: '模型与安全',
+    children: [
+      { id: 'models', title: '模型管理', icon: 'Cpu', pages: [
+        { id: 'llm', title: '大模型接入', icon: 'Cpu' },
+        { id: 'embedding', title: 'Embedding', icon: 'Aim' },
+        { id: 'rerank', title: '重排模型', icon: 'Sort' },
+        { id: 'vectorstore', title: '向量库配置', icon: 'Server' },
+      ] },
+      { id: 'guard', title: '安全护栏', icon: 'Lock', pages: [
+        { id: 'response', title: '应答策略', icon: 'InfoFilled' },
+        { id: 'content', title: '内容防护', icon: 'Lock' },
+        { id: 'deploy', title: '部署模式', icon: 'Server' },
+      ] },
+    ],
+  },
+  {
+    id: 'scene', letter: 'D', title: '场景接入',
+    children: [
+      { id: 'chat', title: '智能问答', icon: 'ChatDotRound', pages: [
+        { id: 'workbench', title: '对话工作台', icon: 'ChatDotRound', view: 'chat' },
+        { id: 'history', title: '会话记录', icon: 'Clock' },
+      ] },
+      { id: 'integration', title: '业务集成', icon: 'Connection', pages: [
+        { id: 'scenarios', title: '接入场景', icon: 'Grid' },
+        { id: 'api', title: '开放 API', icon: 'Code' },
+        { id: 'routing', title: '检索路由', icon: 'Compass' },
+      ] },
+    ],
+  },
+  {
+    id: 'evaluation', letter: 'E', title: '评测与沉淀',
+    children: [
+      { id: 'center', title: '评测中心', icon: 'DocumentChecked', pages: [
+        { id: 'sets', title: '评测集', icon: 'Collection' },
+        { id: 'retrieval', title: '检索评测', icon: 'Search' },
+        { id: 'generation', title: '生成评测', icon: 'MagicStick' },
+        { id: 'reports', title: '评测报告', icon: 'PieChart' },
+      ] },
+      { id: 'feedback', title: '复核回流', icon: 'RefreshRight', pages: [
+        { id: 'queue', title: '待复核队列', icon: 'ListChecks' },
+        { id: 'calibrate', title: '校准动作', icon: 'EditPen' },
+        { id: 'backflow', title: '回流入库', icon: 'Promotion' },
+      ] },
+    ],
+  },
+  {
+    id: 'system', letter: 'F', title: '权限与系统',
+    children: [
+      { id: 'access', title: '权限组织', icon: 'User', pages: [
+        { id: 'users', title: '用户与角色', icon: 'User' },
+        { id: 'policies', title: '权限策略', icon: 'Key' },
+      ] },
+      { id: 'audit', title: '审计日志', icon: 'View', pages: [
+        { id: 'documents', title: '文档操作', icon: 'Document' },
+        { id: 'queries', title: '问答检索', icon: 'Search' },
+        { id: 'exports', title: '访问导出', icon: 'Download' },
+      ] },
+      { id: 'settings', title: '系统设置', icon: 'Setting', pages: [
+        { id: 'storage', title: '存储配置', icon: 'Coin' },
+        { id: 'credentials', title: '凭证与调度', icon: 'Key' },
+        { id: 'dictionary', title: '基础字典', icon: 'MenuIcon' },
+        { id: 'alerts', title: '观测告警', icon: 'Bell' },
+      ] },
+    ],
+  },
+]
+
+export interface FlatRoute {
+  path: string
+  title: string
+  groupTitle: string
+  subTitle: string
+  letter: string
+  icon?: string
+  view?: string
+  groupPath: string
+  subPath: string
+}
+
+export const flatRoutes: FlatRoute[] = menuGroups.flatMap(group =>
+  group.children.flatMap(sub =>
+    sub.pages.map(page => ({
+      path: `/${group.id}/${sub.id}/${page.id}`,
+      groupPath: `/${group.id}/${sub.id}`,
+      subPath: `/${group.id}`,
+      title: page.title,
+      groupTitle: group.title,
+      subTitle: sub.title,
+      letter: group.letter,
+      icon: page.icon,
+      view: page.view,
+    }))
+  )
+)
+
+export const homePath = '/overview/workbench/overview'

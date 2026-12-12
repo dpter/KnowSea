@@ -1,0 +1,219 @@
+"""核心数据模型（练手版）。
+
+对应规划文档第 6 章「关键数据对象」：
+  - 表级、字段级均带中文注释，MySQL 下会写成表/列 COMMENT
+  - 排序规则统一 utf8mb4_general_ci（见 base.py 建库逻辑）
+  - 业务库是事实来源；向量库（Milvus/Qdrant）可由这里的文档/切片重建
+"""
+
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+
+# 所有 MySQL 表统一字符集与排序规则；其他方言会忽略这两个参数
+TABLE_OPTIONS = {
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_general_ci",
+}
+
+
+class TimestampMixin:
+    """通用时间戳字段（各表继承）。"""
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), comment="创建时间"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), comment="更新时间"
+    )
+
+
+class KnowledgeBase(TimestampMixin, Base):
+    """知识库：按业务域隔离的知识集合。"""
+
+    __tablename__ = "knowledge_bases"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "知识库表：按业务域隔离，配置关联的检索与生成模型"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="知识库ID")
+    name: Mapped[str] = mapped_column(String(128), nullable=False, comment="知识库名称")
+    domain: Mapped[Optional[str]] = mapped_column(String(64), comment="业务域，如客户服务/生产制造")
+    description: Mapped[Optional[str]] = mapped_column(Text, comment="知识库描述")
+    status: Mapped[str] = mapped_column(String(20), default="active", comment="状态：active生效/archived归档")
+    visibility: Mapped[str] = mapped_column(String(64), default="全公司", comment="可见范围")
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(64), comment="关联Embedding模型")
+    rerank_model: Mapped[Optional[str]] = mapped_column(String(64), comment="关联重排模型")
+    llm_model: Mapped[Optional[str]] = mapped_column(String(64), comment="关联大模型")
+    owner: Mapped[Optional[str]] = mapped_column(String(64), comment="创建人/负责人")
+
+    documents: Mapped[list["Document"]] = relationship(back_populates="knowledge_base")
+
+
+class Document(TimestampMixin, Base):
+    """文档：治理核心，含版本、有效期、状态、密级、标签。"""
+
+    __tablename__ = "documents"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "文档表：记录来源、版本、有效期、状态、密级与标签"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="文档ID")
+    kb_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_bases.id"), index=True, comment="所属知识库ID"
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False, comment="文档标题/文件名")
+    source_type: Mapped[str] = mapped_column(String(32), default="upload", comment="来源类型：upload上传/connector连接器")
+    source_uri: Mapped[Optional[str]] = mapped_column(String(512), comment="来源地址或原始文件路径")
+    version: Mapped[str] = mapped_column(String(32), default="V1.0", comment="版本号，旧版保留可回溯")
+    valid_to: Mapped[Optional[str]] = mapped_column(String(32), comment="有效期至，到期自动降权停止召回")
+    status: Mapped[str] = mapped_column(String(32), default="uploaded", comment="状态：uploaded/parsed/ready/expired等")
+    department: Mapped[Optional[str]] = mapped_column(String(64), comment="归属部门")
+    security_level: Mapped[str] = mapped_column(String(20), default="内部", comment="密级：公开/内部/机密")
+    tags: Mapped[list] = mapped_column(JSON, default=list, comment="标签列表（自动+人工），JSON数组")
+    uploader: Mapped[Optional[str]] = mapped_column(String(64), comment="上传人")
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="文件SHA-256，用于去重")
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, comment="切片数量")
+
+    knowledge_base: Mapped[KnowledgeBase] = relationship(back_populates="documents")
+    chunks: Mapped[list["Chunk"]] = relationship(back_populates="document")
+
+
+class Chunk(TimestampMixin, Base):
+    """切片：正文存业务库；向量存向量库，通过 vector_id 关联。"""
+
+    __tablename__ = "chunks"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "切片表：正文与页码/章节定位存业务库，向量存向量库"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="切片ID")
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id"), index=True, comment="所属文档ID"
+    )
+    kb_id: Mapped[str] = mapped_column(String(64), index=True, comment="所属知识库ID（冗余便于过滤）")
+    content: Mapped[str] = mapped_column(Text, nullable=False, comment="切片正文")
+    page_no: Mapped[Optional[int]] = mapped_column(Integer, comment="页码，用于溯源定位")
+    section_path: Mapped[Optional[str]] = mapped_column(String(255), comment="章节路径，如 3.2 点检流程")
+    tags: Mapped[list] = mapped_column(JSON, default=list, comment="切片标签，JSON数组")
+    quality_score: Mapped[float] = mapped_column(Float, default=0.0, comment="质量分0-1，用于低质量筛选")
+    hit_count: Mapped[int] = mapped_column(Integer, default=0, comment="历史命中次数")
+    vector_status: Mapped[str] = mapped_column(String(20), default="ready", comment="向量状态：ready/pending/failed")
+    vector_id: Mapped[Optional[str]] = mapped_column(String(64), comment="向量库中的实体ID")
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(64), comment="生成向量所用Embedding模型版本")
+
+    document: Mapped[Document] = relationship(back_populates="chunks")
+
+
+class IngestJob(TimestampMixin, Base):
+    """处理任务：解析→清洗→标签→增强→切分→向量化→入库。"""
+
+    __tablename__ = "ingest_jobs"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "处理任务表：记录入库管线各阶段状态、耗时与失败原因"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="任务ID")
+    document_id: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="关联文档ID")
+    stage: Mapped[str] = mapped_column(String(32), default="queued", comment="当前阶段：queued/parsing/chunking/indexing等")
+    status: Mapped[str] = mapped_column(String(20), default="queued", comment="状态：queued/running/success/failed")
+    attempt: Mapped[int] = mapped_column(Integer, default=0, comment="已重试次数")
+    error_code: Mapped[Optional[str]] = mapped_column(String(64), comment="失败错误码")
+    error_message: Mapped[Optional[str]] = mapped_column(Text, comment="可安全展示的失败原因")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, comment="耗时（毫秒）")
+    operator: Mapped[Optional[str]] = mapped_column(String(64), comment="触发人/操作人")
+
+
+class ChatSession(TimestampMixin, Base):
+    """会话：一次问答对话的容器。"""
+
+    __tablename__ = "chat_sessions"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "会话表：一次对话的容器，记录标题、用户与绑定知识库"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="会话ID")
+    title: Mapped[str] = mapped_column(String(255), default="新会话", comment="会话标题，通常取首个问题")
+    user: Mapped[str] = mapped_column(String(64), default="admin", comment="提问用户")
+    kb_id: Mapped[Optional[str]] = mapped_column(String(64), comment="路由知识库ID，空表示自动路由")
+
+    messages: Mapped[list["ChatMessage"]] = relationship(back_populates="session")
+
+
+class ChatMessage(TimestampMixin, Base):
+    """消息：用户提问与助手回答，含溯源引用与性能记录。"""
+
+    __tablename__ = "chat_messages"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "问答消息表：用户问题与助手回答，含引用、token、时延与反馈"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="消息ID")
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_sessions.id"), index=True, comment="所属会话ID"
+    )
+    role: Mapped[str] = mapped_column(String(16), comment="角色：user用户/assistant助手")
+    content: Mapped[str] = mapped_column(Text, comment="消息正文")
+    citations: Mapped[list] = mapped_column(JSON, default=list, comment="溯源引用数组：文档名/页码/切片/分数")
+    model: Mapped[Optional[str]] = mapped_column(String(64), comment="调用的大模型名称")
+    token: Mapped[int] = mapped_column(Integer, default=0, comment="消耗token数")
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0, comment="响应时延（毫秒）")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, comment="接地置信度，低于阈值触发拒答")
+    feedback: Mapped[Optional[str]] = mapped_column(String(20), comment="用户反馈：like赞/dislike踩等")
+
+    session: Mapped[ChatSession] = relationship(back_populates="messages")
+
+
+class Feedback(TimestampMixin, Base):
+    """反馈：只记录线索，不直接修改正式知识或索引。"""
+
+    __tablename__ = "feedbacks"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "反馈表：赞踩/纠错/未命中等线索，进入人工复核队列"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="反馈ID")
+    source: Mapped[str] = mapped_column(String(32), default="chat", comment="来源：chat对话/workflow业务嵌入/api")
+    question: Mapped[str] = mapped_column(Text, comment="原始问题")
+    answer: Mapped[Optional[str]] = mapped_column(Text, comment="原答案，便于复核对照")
+    citations: Mapped[list] = mapped_column(JSON, default=list, comment="原答案的溯源引用，JSON数组")
+    feedback_type: Mapped[str] = mapped_column(String(32), comment="反馈类型：like/dislike/correct/miss")
+    issue_type: Mapped[Optional[str]] = mapped_column(String(64), comment="问题分类：缺资料/资料过期/切片差等")
+    priority: Mapped[str] = mapped_column(String(16), default="中", comment="优先级：高/中/低")
+    status: Mapped[str] = mapped_column(String(32), default="pending", comment="状态：pending/processing/backflowed/ignored")
+    kb_id: Mapped[Optional[str]] = mapped_column(String(64), comment="关联知识库ID，便于定位")
+    handler: Mapped[Optional[str]] = mapped_column(String(64), comment="处理人")
+
+
+class EvaluationSet(TimestampMixin, Base):
+    """评测集：黄金问答对的版本化集合。"""
+
+    __tablename__ = "evaluation_sets"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "评测集表：黄金问答对集合，版本留存支持回归对比"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="评测集ID")
+    name: Mapped[str] = mapped_column(String(128), comment="评测集名称")
+    version: Mapped[str] = mapped_column(String(20), default="V1.0", comment="版本号")
+    kb_ids: Mapped[list] = mapped_column(JSON, default=list, comment="覆盖的知识库ID列表，JSON数组")
+    owner: Mapped[Optional[str]] = mapped_column(String(64), comment="维护人")
+    status: Mapped[str] = mapped_column(String(20), default="active", comment="状态：active生效/draft草稿")
+
+
+class EvaluationCase(TimestampMixin, Base):
+    """评测用例：单条标准问答对。"""
+
+    __tablename__ = "evaluation_cases"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "评测用例表：单条问题、期望答案与期望命中范围"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="用例ID")
+    set_id: Mapped[str] = mapped_column(String(64), index=True, comment="所属评测集ID")
+    question: Mapped[str] = mapped_column(Text, comment="测试问题")
+    expected_answer: Mapped[Optional[str]] = mapped_column(Text, comment="期望答案摘要")
+    expected_docs: Mapped[list] = mapped_column(JSON, default=list, comment="期望命中的文档/切片ID，JSON数组")
+    tags: Mapped[list] = mapped_column(JSON, default=list, comment="问题标签，JSON数组")
+    should_refuse: Mapped[int] = mapped_column(Integer, default=0, comment="是否应拒答：1是（无依据边界题）")
+
+
+class EvaluationRun(TimestampMixin, Base):
+    """评测运行：一次评测的配置快照与指标结果。"""
+
+    __tablename__ = "evaluation_runs"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "评测运行表：记录配置快照与Recall/MRR/接地率等指标"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="运行ID")
+    set_id: Mapped[str] = mapped_column(String(64), index=True, comment="使用的评测集ID")
+    config_snapshot: Mapped[dict] = mapped_column(JSON, default=dict, comment="检索/模型配置快照，JSON对象")
+    recall_at_5: Mapped[float] = mapped_column(Float, default=0.0, comment="Recall@5 召回率")
+    mrr: Mapped[float] = mapped_column(Float, default=0.0, comment="MRR 平均倒数排名")
+    groundedness: Mapped[float] = mapped_column(Float, default=0.0, comment="答案接地率，防幻觉指标")
+    status: Mapped[str] = mapped_column(String(20), default="completed", comment="状态：running/completed/failed")

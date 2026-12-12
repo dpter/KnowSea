@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/*.db
+data/*.db-journal
+data/uvicorn.pid
+logs/
+*.err.log
+.pytest_cache/
