@@ -1,7 +1,7 @@
 """知识库 / 文档 / 切片 / 任务的请求与响应模型。"""
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -82,6 +82,8 @@ class ChunkOut(ORMModel):
     document_id: str
     kb_id: str
     content: str
+    block_order: Optional[int] = None
+    block_type: Optional[str] = None
     page_no: Optional[int]
     section_path: Optional[str]
     tags: list
@@ -91,14 +93,53 @@ class ChunkOut(ORMModel):
     embedding_model: Optional[str]
 
 
+class JobStageOut(BaseModel):
+    stage: str
+    elapsed_ms: int
+    detail: Optional[str] = None
+
+
+class JobLogOut(BaseModel):
+    elapsed_ms: int
+    stage: str
+    level: Literal["INFO", "WARNING", "ERROR"]
+    message: str
+
+
 class JobOut(ORMModel):
     id: str
     document_id: Optional[str]
     stage: str
     status: str
+    stage_history: Optional[list[JobStageOut]] = None
+    run_logs: Optional[list[JobLogOut]] = None
     attempt: int
     error_code: Optional[str]
     error_message: Optional[str]
     duration_ms: int
     operator: Optional[str]
     created_at: datetime
+
+
+class DocumentUploadResult(BaseModel):
+    """单个文件的上传结果：新建成功或命中 SHA-256 去重。"""
+
+    filename: str
+    status: Literal["created", "duplicate", "rejected", "failed"]
+    error_code: Optional[str] = None
+    document_id: Optional[str] = None
+    job_id: Optional[str] = None
+    content_hash: Optional[str] = None
+    object_uri: Optional[str] = None
+    message: Optional[str] = None
+
+
+class DocumentUploadResponse(BaseModel):
+    """批量上传响应，逐文件返回结果，便于前端逐条展示。"""
+
+    total: int
+    created: int
+    duplicated: int
+    rejected: int = 0
+    failed: int = 0
+    items: list[DocumentUploadResult]

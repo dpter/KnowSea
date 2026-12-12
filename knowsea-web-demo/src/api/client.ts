@@ -42,7 +42,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     response = await fetch(buildUrl(path, query), {
       ...rest,
       headers: {
-        'Content-Type': 'application/json',
+        ...(rest.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
         ...(headers || {}),
       },
     })
@@ -71,6 +71,10 @@ export function post<T>(path: string, body: unknown): Promise<T> {
 
 export function get<T>(path: string, query?: RequestOptions['query']): Promise<T> {
   return request<T>(path, { method: 'GET', query })
+}
+
+export function postForm<T>(path: string, body: FormData): Promise<T> {
+  return request<T>(path, { method: 'POST', body })
 }
 
 /** 探活：Vite 会把 /health 也代理到后端 */

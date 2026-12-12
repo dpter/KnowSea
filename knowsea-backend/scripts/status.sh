@@ -14,6 +14,7 @@ cd "$ROOT"
 
 PID_FILE="data/uvicorn.pid"
 LOG_FILE="logs/uvicorn.log"
+APP_LOG="logs/app.log"
 PORT=8000
 
 echo "=== 健康探针 ==="
@@ -39,9 +40,20 @@ else
 fi
 
 echo ""
-echo "=== 日志尾部 ==="
+echo "=== 结构化日志尾部（logs/app.log） ==="
+if [ -f "$APP_LOG" ]; then
+  tail -8 "$APP_LOG"
+else
+  echo "无结构化日志文件"
+fi
+
+echo ""
+echo "=== uvicorn 日志尾部（logs/uvicorn.log） ==="
 if [ -f "$LOG_FILE" ]; then
   tail -8 "$LOG_FILE"
 else
-  echo "无日志文件"
+  echo "无 uvicorn 日志文件"
 fi
+
+echo ""
+echo "实时跟踪：bash scripts/logs.sh"

@@ -22,9 +22,13 @@ from app.core.config import settings
 from app.core.errors import (
     APIError, api_error_handler, unhandled_error_handler, validation_error_handler,
 )
+from app.core.logging_utils import bind_log_context, configure_logging, reset_log_context
 from app.core.utils import new_id
 from app.db.base import SessionLocal, init_db
 from app.db.seed import seed_all
+
+
+configure_logging()
 
 
 @asynccontextmanager
@@ -61,16 +65,23 @@ logger = logging.getLogger("knowsea")
 async def request_id_middleware(request: Request, call_next):
     """请求 ID + 访问日志：ID 贯穿日志与错误响应，便于排障。"""
     request.state.request_id = new_id("req", 10)
+    tokens = bind_log_context(request_id=request.state.request_id)
     started = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = int((time.perf_counter() - started) * 1000)
-    logger.info(
-        "%s %s -> %s (%dms) [request_id=%s]",
-        request.method, request.url.path, response.status_code,
-        elapsed_ms, request.state.request_id,
-    )
-    response.headers["X-Request-ID"] = request.state.request_id
-    return response
+    response = None
+    try:
+        response = await call_next(request)
+        return response
+    finally:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        status_code = response.status_code if response is not None else 500
+        logger.info(
+            "%s %s -> %s (%dms) [request_id=%s]",
+            request.method, request.url.path, status_code,
+            elapsed_ms, request.state.request_id,
+        )
+        if response is not None:
+            response.headers["X-Request-ID"] = request.state.request_id
+        reset_log_context(tokens)
 
 
 # 统一错误响应

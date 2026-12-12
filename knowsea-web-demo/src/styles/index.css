@@ -238,6 +238,9 @@ body {
 .upload-hint { font-size: 11px; color: #98a2b3; margin-top: 8px; }
 .upload-form { margin-top: 18px; }
 .form-footer-tip { font-size: 11px; color: #98a2b3; text-align: center; margin-top: 8px; }
+.queue-empty { padding: 18px 0; text-align: center; font-size: 12px; color: #98a2b3; }
+.result-summary { font-size: 12px; color: #667085; margin-bottom: 10px; }
+.chunk-content { white-space: pre-wrap; line-height: 1.6; max-height: 140px; overflow: auto; font-size: 12px; color: #344054; }
 .pipeline-flow { display: flex; align-items: flex-start; gap: 4px; margin-bottom: 14px; flex-wrap: wrap; }
 .pipeline-node { display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 11px; color: #475467; position: relative; }
 .pipeline-index { width: 24px; height: 24px; border-radius: 50%; background: #eef3ff; color: #2f6bff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 11px; }

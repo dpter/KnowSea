@@ -1,9 +1,9 @@
 /** 按业务模块分组的 API 调用，页面只依赖这里，不直接写 fetch。 */
 
-import { get, post } from './client'
+import { get, post, postForm } from './client'
 import type {
-  ChatResult, DocumentItem, EvaluationSetItem, FeedbackItem,
-  KnowledgeBase, Page, SearchResult,
+  ChatResult, DocumentItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
+  IngestJob, KnowledgeBase, Page, SearchResult, UploadCapabilities,
 } from './types'
 
 export const knowledgeApi = {
@@ -16,6 +16,16 @@ export const knowledgeApi = {
     get<Page<DocumentItem>>(`/knowledge-bases/${kbId}/documents`, { size: 100 }),
 
   listChunks: (documentId: string) => get<any[]>(`/documents/${documentId}/chunks`),
+}
+
+export const documentApi = {
+  capabilities: () => get<UploadCapabilities>('/knowledge-bases/upload-capabilities'),
+  retryJob: (jobId: string) => post<IngestJob>(`/jobs/${jobId}/retry`, {}),
+  upload: (kbId: string, formData: FormData) =>
+    postForm<DocumentUploadResponse>(`/knowledge-bases/${kbId}/documents/upload`, formData),
+
+  getLatestJob: (docId: string) => get<IngestJob | null>(`/documents/${docId}/jobs/latest`),
+  getJob: (jobId: string) => get<IngestJob>(`/jobs/${jobId}`),
 }
 
 export const retrievalApi = {

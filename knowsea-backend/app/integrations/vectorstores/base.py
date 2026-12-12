@@ -39,6 +39,9 @@ class VectorStore(ABC):
         """写入/更新向量（练手骨架，各实现按需覆盖）。"""
         raise NotImplementedError("该向量库实现暂未支持写入")
 
+    def delete_chunks(self, chunk_ids: list[str]) -> None:
+        """Optional cleanup for superseded or incomplete index entries."""
+
     def rebuild_from_db(self, db: Session) -> int:
         """从业务库全量重建索引（练手骨架）。"""
         raise NotImplementedError("该向量库实现暂未支持重建")

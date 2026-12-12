@@ -95,3 +95,5 @@ def init_db() -> None:
     ensure_database()
     from app.db import models  # noqa: F401  确保模型注册到 Base.metadata
     Base.metadata.create_all(bind=engine)
+    from app.db.ingest_schema import upgrade_ingest_schema
+    upgrade_ingest_schema(engine)

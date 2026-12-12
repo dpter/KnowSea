@@ -12,11 +12,14 @@ class ParsedBlock:
     page_no: int | None = None
     section_path: str | None = None
     block_type: str = "text"  # text / table / image
+    image_ref: str | None = None
+    retrieval_note: str | None = None
 
 
 @dataclass
 class ParsedDocument:
     blocks: list[ParsedBlock] = field(default_factory=list)
+    images: dict[str, bytes] = field(default_factory=dict)
     parser_name: str = ""
     parser_version: str = ""
 
@@ -33,7 +36,8 @@ class Parser(ABC):
     """
 
     @abstractmethod
-    def parse(self, file_path: Path) -> ParsedDocument:
+    def parse(self, file_path: Path, display_name: str | None = None) -> ParsedDocument:
+        """display_name 用于对外服务保留原始文件名（本地路径可能已重命名）。"""
         raise NotImplementedError
 
     @property

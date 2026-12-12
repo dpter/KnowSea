@@ -52,6 +52,54 @@ export interface Chunk {
   vector_status: string
 }
 
+export interface DocumentUploadResult {
+  filename: string
+  status: 'created' | 'duplicate' | 'rejected' | 'failed'
+  error_code?: string | null
+  document_id?: string | null
+  job_id?: string | null
+  content_hash?: string | null
+  object_uri?: string | null
+  message?: string | null
+}
+
+export interface DocumentUploadResponse {
+  total: number
+  created: number
+  duplicated: number
+  rejected: number
+  failed: number
+  items: DocumentUploadResult[]
+}
+
+export interface IngestStage {
+  stage: string
+  elapsed_ms: number
+  detail?: string | null
+}
+
+export interface IngestRunLog {
+  elapsed_ms: number
+  stage: string
+  level: 'INFO' | 'WARNING' | 'ERROR'
+  message: string
+}
+
+export interface IngestJob {
+  id: string
+  document_id?: string | null
+  stage: string
+  status: string
+  stage_history?: IngestStage[] | null
+  run_logs?: IngestRunLog[] | null
+  attempt: number
+  error_code?: string | null
+  error_message?: string | null
+  duration_ms: number
+  operator?: string | null
+  created_at: string
+}
+
 export interface SearchHit {
   chunk_id: string
   document_id: string
@@ -117,4 +165,11 @@ export interface EvaluationSetItem {
   owner?: string | null
   status: string
   created_at: string
+}
+
+export interface UploadCapabilities {
+  extensions: string[]
+  max_file_mb: number
+  max_batch_mb: number
+  max_files: number
 }

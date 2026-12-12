@@ -10,7 +10,12 @@ def get_parser() -> Parser:
     from app.core.config import settings
 
     if settings.parser_backend == "mineru":
-        return MinerUParser(api_url=settings.mineru_api_url)
+        return MinerUParser(
+            api_url=settings.mineru_effective_base_url,
+            api_token=settings.mineru_api_token,
+            poll_interval=settings.mineru_poll_interval,
+            poll_timeout=settings.mineru_poll_timeout,
+        )
     return StubParser()
 
 

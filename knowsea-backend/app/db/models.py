@@ -9,7 +9,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -56,7 +56,10 @@ class Document(TimestampMixin, Base):
     """文档：治理核心，含版本、有效期、状态、密级、标签。"""
 
     __tablename__ = "documents"
-    __table_args__ = {**TABLE_OPTIONS, "comment": "文档表：记录来源、版本、有效期、状态、密级与标签"}
+    __table_args__ = (
+        UniqueConstraint("kb_id", "managed_hash", name="uq_documents_managed_hash"),
+        {**TABLE_OPTIONS, "comment": "文档表：记录来源、版本、有效期、状态、密级与标签"},
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="文档ID")
     kb_id: Mapped[str] = mapped_column(
@@ -72,6 +75,11 @@ class Document(TimestampMixin, Base):
     security_level: Mapped[str] = mapped_column(String(20), default="内部", comment="密级：公开/内部/机密")
     tags: Mapped[list] = mapped_column(JSON, default=list, comment="标签列表（自动+人工），JSON数组")
     uploader: Mapped[Optional[str]] = mapped_column(String(64), comment="上传人")
+    # 新上传的并发判重键；历史文档保留原 content_hash，不强行合并重复数据。
+    managed_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    object_uri: Mapped[Optional[str]] = mapped_column(String(512))
+    active_revision: Mapped[Optional[str]] = mapped_column(String(64))
+    active_job_id: Mapped[Optional[str]] = mapped_column(String(64))
     content_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="文件SHA-256，用于去重")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, comment="切片数量")
 
@@ -91,6 +99,10 @@ class Chunk(TimestampMixin, Base):
     )
     kb_id: Mapped[str] = mapped_column(String(64), index=True, comment="所属知识库ID（冗余便于过滤）")
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="切片正文")
+    ingest_revision: Mapped[Optional[str]] = mapped_column(String(64))
+    block_order: Mapped[Optional[int]] = mapped_column(Integer)
+    block_type: Mapped[Optional[str]] = mapped_column(String(20))
+    search_text: Mapped[Optional[str]] = mapped_column(Text)
     page_no: Mapped[Optional[int]] = mapped_column(Integer, comment="页码，用于溯源定位")
     section_path: Mapped[Optional[str]] = mapped_column(String(255), comment="章节路径，如 3.2 点检流程")
     tags: Mapped[list] = mapped_column(JSON, default=list, comment="切片标签，JSON数组")
@@ -104,7 +116,7 @@ class Chunk(TimestampMixin, Base):
 
 
 class IngestJob(TimestampMixin, Base):
-    """处理任务：解析→清洗→标签→增强→切分→向量化→入库。"""
+    """处理任务：记录当前执行阶段及本次运行路径。"""
 
     __tablename__ = "ingest_jobs"
     __table_args__ = {**TABLE_OPTIONS, "comment": "处理任务表：记录入库管线各阶段状态、耗时与失败原因"}
@@ -113,6 +125,8 @@ class IngestJob(TimestampMixin, Base):
     document_id: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="关联文档ID")
     stage: Mapped[str] = mapped_column(String(32), default="queued", comment="当前阶段：queued/parsing/chunking/indexing等")
     status: Mapped[str] = mapped_column(String(20), default="queued", comment="状态：queued/running/success/failed")
+    stage_history: Mapped[Optional[list[dict[str, str | int]]]] = mapped_column(JSON, comment="本次执行经过的阶段")
+    run_logs: Mapped[Optional[list[dict[str, str | int]]]] = mapped_column(JSON, comment="本次运行的精简执行日志")
     attempt: Mapped[int] = mapped_column(Integer, default=0, comment="已重试次数")
     error_code: Mapped[Optional[str]] = mapped_column(String(64), comment="失败错误码")
     error_message: Mapped[Optional[str]] = mapped_column(Text, comment="可安全展示的失败原因")

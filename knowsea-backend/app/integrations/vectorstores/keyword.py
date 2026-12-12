@@ -9,7 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.utils import Timer
-from app.db.models import Chunk
+from app.db.models import Chunk, Document
+from app.db.publication import published_chunk
 from app.integrations.vectorstores.base import ScoredChunk, VectorStore
 
 
@@ -32,16 +33,17 @@ class KeywordVectorStore(VectorStore):
         kb_ids: list[str] | None = None,
     ) -> list[ScoredChunk]:
         with Timer() as timer:
-            stmt = select(Chunk).where(Chunk.vector_status == "ready")
+            stmt = select(Chunk).join(Document).where(published_chunk())
             if kb_ids:
                 stmt = stmt.where(Chunk.kb_id.in_(kb_ids))
 
             q_grams = _bigrams(query)
             scored: list[ScoredChunk] = []
             for chunk in db.scalars(stmt).all():
-                c_grams = _bigrams(chunk.content)
+                text = chunk.search_text or chunk.content
+                c_grams = _bigrams(text)
                 similarity = len(q_grams & c_grams) / max(1, len(q_grams))
-                keyword = sum(1 for g in q_grams if g in chunk.content) / max(1, len(q_grams))
+                keyword = sum(1 for g in q_grams if g in text.lower()) / max(1, len(q_grams))
                 score = 0.6 * similarity + 0.4 * keyword
                 if score <= 0:
                     continue

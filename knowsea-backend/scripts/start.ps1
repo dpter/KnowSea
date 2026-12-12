@@ -33,6 +33,14 @@ if ($listener) {
     exit 1
 }
 
+# The launcher must check the same interpreter it will use for Uvicorn.
+& $Python -c 'from langgraph.graph import StateGraph' 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '当前 KnowSea 虚拟环境无法导入 LangGraph，请先同步后端依赖：' -ForegroundColor Red
+    Write-Host '  uv pip install --python .\knowsea\Scripts\python.exe -r requirements.txt'
+    exit 1
+}
+
 # stdout/stderr 不能重定向到同一文件，分开写
 $proc = Start-Process -FilePath $Python `
     -ArgumentList '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', "$Port", '--reload' `

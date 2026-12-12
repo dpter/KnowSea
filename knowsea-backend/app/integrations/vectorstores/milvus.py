@@ -1,53 +1,194 @@
-"""Milvus 向量库适配器（骨架）。
+"""Milvus 向量库适配器（真实写入 / 检索）。
 
-接入步骤（留给你练手完善）：
-  1. pip install pymilvus
-  2. 启动 Milvus Standalone（Docker Compose）
-  3. 在 __init__ 建立连接，实现 search / upsert / rebuild_from_db
-  4. .env 设置 VECTOR_STORE=milvus
+业务库仍是事实来源：Milvus 只存 chunk_id + kb_id + dense_vector，
+正文与元数据由 RetrievalService 回 MySQL 的 chunks 表取。
 
-search 返回 ScoredChunk(chunk_id, score)，正文由检索服务回业务库取，
-这样业务库始终是事实来源，Milvus 可随时重建。
+Embedding 复用 app.lm.embedding 的 BGE-M3 适配器；模型不可用时
+upsert 返回 0、search 返回空，由上层降级到关键词召回。
 """
 
+from __future__ import annotations
+
+import json
+import logging
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
+from app.core.logging_utils import safe_str
+from app.db.models import Chunk, Document
+from app.db.publication import published_chunk
 from app.integrations.vectorstores.base import ScoredChunk, VectorStore
+from app.lm.embedding import generate_embeddings, generate_query_embedding
+
+logger = logging.getLogger("knowsea.milvus")
 
 
 class MilvusVectorStore(VectorStore):
-    def __init__(self, host: str = "localhost", port: int = 19530,
-                 collection: str = "knowsea_chunks") -> None:
+    def __init__(
+        self,
+        host: str = "localhost",
+        port: int = 19530,
+        collection: str = "knowsea_chunks",
+    ) -> None:
         self.host = host
         self.port = port
         self.collection = collection
         self._client: Any = None
 
-    def _connect(self) -> None:
+    def _connect(self) -> Any:
         if self._client is not None:
-            return
+            return self._client
         try:
             from pymilvus import MilvusClient
         except ImportError as exc:
-            raise RuntimeError(
-                "使用 Milvus 需要先安装：pip install pymilvus"
-            ) from exc
-        self._client = MilvusClient(uri=f"http://{self.host}:{self.port}")
+            raise RuntimeError("使用 Milvus 需要先安装：pip install pymilvus") from exc
+        self._client = MilvusClient(uri=f"http://{self.host}:{self.port}", timeout=settings.milvus_timeout)
+        return self._client
 
-    def search(self, db: Session, query: str, top_k: int = 20,
-               kb_ids: list[str] | None = None) -> list[ScoredChunk]:
-        # 真实实现：Embedding (query) → client.search(collection, ...) → 映射 chunk_id
-        self._connect()
-        raise NotImplementedError(
-            "Milvus 检索待实现：需要接 Embedding Provider 并写入向量后使用"
+    def _ensure_collection(self, dim: int) -> None:
+        client = self._connect()
+        if client.has_collection(collection_name=self.collection):
+            return
+
+        from pymilvus import DataType
+
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=True)
+        schema.add_field("chunk_id", DataType.VARCHAR, is_primary=True, max_length=64)
+        schema.add_field("kb_id", DataType.VARCHAR, max_length=64)
+        schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
+
+        metric = (settings.milvus_metric_type or "COSINE").upper()
+        if metric not in {"IP", "COSINE", "L2"}:
+            metric = "COSINE"
+
+        index_params = client.prepare_index_params()
+        index_params.add_index(
+            field_name="dense_vector",
+            index_type="AUTOINDEX",
+            metric_type=metric,
         )
+        client.create_collection(
+            collection_name=self.collection,
+            schema=schema,
+            index_params=index_params,
+        )
+        logger.info("Milvus 集合已创建：%s（dim=%d, metric=%s）", self.collection, dim, metric)
 
     def upsert(self, items: list[dict[str, Any]]) -> int:
-        self._connect()
-        raise NotImplementedError("Milvus 写入待实现")
+        """写入带 dense_vector 的切片；没有向量时返回 0，不抛异常。"""
+        vectors = [item for item in items if item.get("dense_vector")]
+        if not vectors:
+            logger.debug("没有可用向量，跳过 Milvus 写入")
+            return 0
+
+        client = self._connect()
+        dim = len(vectors[0]["dense_vector"])
+        self._ensure_collection(dim)
+
+        data = [
+            {
+                "chunk_id": str(item["chunk_id"]),
+                "kb_id": str(item.get("kb_id") or ""),
+                "dense_vector": [float(v) for v in item["dense_vector"]],
+            }
+            for item in vectors
+        ]
+        result = client.upsert(collection_name=self.collection, data=data, timeout=settings.milvus_timeout)
+        count = result.get("upsert_count")
+        if type(count) is not int:
+            raise RuntimeError("Milvus 未返回确认写入数")
+        logger.info("Milvus 确认写入：%d/%d 条", count, len(data))
+        return count
+
+    def delete_chunks(self, chunk_ids: list[str]) -> None:
+        if not chunk_ids:
+            return
+        client = self._connect()
+        if not client.has_collection(collection_name=self.collection, timeout=settings.milvus_timeout):
+            return
+        for i in range(0, len(chunk_ids), 500):
+            client.delete(collection_name=self.collection, ids=chunk_ids[i:i + 500], timeout=settings.milvus_timeout)
+
+    def search(
+        self,
+        db: Session,
+        query: str,
+        top_k: int = 20,
+        kb_ids: list[str] | None = None,
+    ) -> list[ScoredChunk]:
+        try:
+            client = self._connect()
+            if not client.has_collection(collection_name=self.collection, timeout=settings.milvus_timeout):
+                logger.debug("Milvus 集合不存在：%s", self.collection)
+                return []
+        except Exception as exc:
+            logger.warning("Milvus 不可用：%s", type(exc).__name__)
+            return []
+
+        query_vector = generate_query_embedding(query)
+        if not query_vector or not query_vector.get("dense"):
+            logger.info("查询向量不可用，Milvus 返回空结果")
+            return []
+
+        metric = (settings.milvus_metric_type or "COSINE").upper()
+        if metric not in {"IP", "COSINE", "L2"}:
+            metric = "COSINE"
+
+        filt = ""
+        if kb_ids:
+            filt = f"kb_id in {json.dumps([str(k) for k in kb_ids])}"
+
+        try:
+            results = client.search(
+                collection_name=self.collection,
+                data=[[float(v) for v in query_vector["dense"]]],
+                anns_field="dense_vector",
+                limit=top_k,
+                filter=filt,
+                output_fields=["chunk_id"],
+                search_params={"metric_type": metric},
+                consistency_level="Strong",
+                timeout=settings.milvus_timeout,
+            )
+        except Exception as exc:
+            logger.warning("Milvus 检索失败：%s", safe_str(exc))
+            return []
+
+        scored: list[ScoredChunk] = []
+        for hit in results[0] if results else []:
+            entity = hit.get("entity") or {}
+            chunk_id = entity.get("chunk_id") or hit.get("id")
+            if not chunk_id:
+                continue
+            scored.append(ScoredChunk(
+                chunk_id=str(chunk_id),
+                score=float(hit.get("distance") or hit.get("score") or 0.0),
+            ))
+        scored.sort(key=lambda x: x.score, reverse=True)
+        return scored[:top_k]
 
     def rebuild_from_db(self, db: Session) -> int:
-        self._connect()
-        raise NotImplementedError("Milvus 重建待实现")
+        """从业务库切片重建 Milvus 索引（复用同一套 Embedding）。"""
+        chunks = db.scalars(select(Chunk).join(Document).where(published_chunk())).all()
+        total = 0
+        batch_size = 5
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start:start + batch_size]
+            embeddings = generate_embeddings([c.search_text or c.content for c in batch])
+            if not embeddings:
+                logger.warning("Embedding 不可用，重建索引跳过 %d 条", len(batch))
+                continue
+            items = [
+                {
+                    "chunk_id": chunk.id,
+                    "kb_id": chunk.kb_id,
+                    "dense_vector": embeddings["dense"][index],
+                }
+                for index, chunk in enumerate(batch)
+            ]
+            total += self.upsert(items)
+        logger.info("Milvus 重建完成：%d 条", total)
+        return total
