@@ -13,14 +13,14 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-PY=".venv/Scripts/python.exe"
+PY="knowsea/Scripts/python.exe"
 PID_FILE="data/uvicorn.pid"
 LOG_FILE="logs/uvicorn.log"
 PORT=8000
 
 if [ ! -f "$PY" ]; then
   echo "找不到虚拟环境 Python：$PY"
-  echo "请先在项目根目录执行：python -m venv .venv && .venv/Scripts/python.exe -m pip install -r requirements.txt"
+  echo "请先在项目根目录执行：uv venv knowsea --python 3.12 && uv pip install --python knowsea/Scripts/python.exe -r requirements.txt"
   exit 1
 fi
 

@@ -5,14 +5,14 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$Python = Join-Path $Root '.venv\Scripts\python.exe'
+$Python = Join-Path $Root 'knowsea\Scripts\python.exe'
 $PidFile = Join-Path $Root 'data\uvicorn.pid'
 $LogFile = Join-Path $Root 'logs\uvicorn.log'
 $ErrLog = Join-Path $Root 'logs\uvicorn.err.log'
 $Port = 8000
 
 if (-not (Test-Path $Python)) {
-    Write-Host '找不到虚拟环境 Python，请先执行：python -m venv .venv' -ForegroundColor Red
+    Write-Host '找不到虚拟环境 Python，请先执行：uv venv knowsea --python 3.12' -ForegroundColor Red
     exit 1
 }
 
