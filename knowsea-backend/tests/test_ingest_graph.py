@@ -49,9 +49,12 @@ class IngestTests(TestCase):
             db.add_all([KnowledgeBase(id="test", name="Test"), KnowledgeBase(id="other", name="Other")])
         self.patch_settings(upload_dir=str(Path(temp, "uploads")), vector_store="keyword", parser_backend="stub",
                             allowed_upload_exts=".pdf,.md,.txt", minio_endpoint="", ingest_image_enrichment=False,
-                            embedding_dim=2, max_upload_files=12, max_upload_mb=1, max_upload_batch_mb=3)
+                            embedding_dim=2, max_upload_files=12, max_upload_mb=1, max_upload_batch_mb=3,
+                            # 入库链路测试不关心身份；鉴权行为在 test_auth_acl.py 里单独验证
+                            auth_enabled=False)
         self.enterContext(patch("app.services.ingest.SessionLocal", self.sessions))
-        self.enterContext(patch("app.services.retrieval.rerank_docs", side_effect=lambda query, rows: rows))
+        self.enterContext(patch("app.services.retrieval.rerank_docs",
+                                side_effect=lambda query, rows: (rows, False)))
 
         def database():
             with self.sessions() as db:
@@ -143,7 +146,7 @@ class IngestTests(TestCase):
 
         def failed_upsert(batch):
             # Milvus could acknowledge fewer rows than requested; the pending revision must be invisible.
-            fake_store.search.return_value = [ScoredChunk(batch[0]["chunk_id"], 1.0)]
+            fake_store.search_routes.return_value = {"dense": [ScoredChunk(batch[0]["chunk_id"], 1.0)]}
             with self.sessions() as db:
                 ids = [r.id for r in db.scalars(select(Chunk).join(Document).where(published_chunk()))]
             self.assertEqual(ids, [old_id])
@@ -151,7 +154,8 @@ class IngestTests(TestCase):
             return 0
 
         with patch("app.import_process.main_graph.get_vector_store", return_value=fake_store), \
-                patch("app.import_process.main_graph.generate_embeddings", return_value={"dense": [[0.5, 0.5]]}), \
+                patch("app.import_process.main_graph.generate_embeddings",
+                      return_value={"dense": [[0.5, 0.5]], "sparse": [{1: 0.5}]}), \
                 patch("app.services.retrieval.get_vector_store", return_value=fake_store):
             fake_store.upsert.side_effect = failed_upsert
             response = self.client.post(f"{PREFIX}/documents/{doc}/retry")
@@ -258,6 +262,26 @@ class IngestTests(TestCase):
             self.assertEqual(self.chunks(row["document_id"])[0]["page_no"], 2)
             self.assertEqual(self.upload(("fake.pdf", b"not pdf"))["items"][0]["error_code"], "INVALID_PDF")
 
+    def test_image_only_block_attaches_to_previous_chunk(self):
+        # 纯图片块没有可检索文字，不应变成一条只有哈希路径的废切片
+        row = self.upload(("fig.md", "# 章节\n\n正文段落。\n\n![](images/a.jpg)\n"))["items"][0]
+        chunks = self.chunks(row["document_id"])
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0]["content"], "正文段落。")
+        self.assertNotIn("![](", chunks[0]["content"])
+
+    def test_table_block_is_split_with_repeated_header(self):
+        rows = "\n".join(f"| 故障{i} | 原因{i} |" for i in range(120))
+        text = f"# 排查\n\n| 问题 | 原因 |\n| --- | --- |\n{rows}\n"
+        row = self.upload(("table.md", text))["items"][0]
+        chunks = self.chunks(row["document_id"])
+        tables = [c for c in chunks if c["block_type"] == "table"]
+        self.assertGreater(len(tables), 1)
+        # 每个分片都要带表头，否则切开后就不知道每列是什么
+        for chunk in tables:
+            self.assertTrue(chunk["content"].startswith("| 问题 | 原因 |"))
+            self.assertLessEqual(len(chunk["content"]), settings.chunk_max_chars)
+
     def test_restores_original_from_object_store(self):
         self.patch_settings(minio_endpoint="mock")
         with patch("app.import_process.main_graph.upload_file_to_minio", return_value="bucket/obj"):
@@ -345,8 +369,39 @@ class ComponentTests(TestCase):
         store = MilvusVectorStore()
         store._client = Mock()
         store._client.has_collection.return_value = True
+        store._client.describe_collection.return_value = {
+            "fields": [{"name": "chunk_id"}, {"name": "kb_id"}, {"name": "dense_vector"}],
+        }
         store._client.upsert.return_value = {"upsert_count": 0}
         self.assertEqual(store.upsert([{"chunk_id": "ck", "kb_id": "kb", "dense_vector": [1.0]}]), 0)
+
+    def test_milvus_writes_sparse_and_fuses_two_routes(self):
+        store = MilvusVectorStore()
+        store._client = Mock()
+        store._client.has_collection.return_value = True
+        store._client.describe_collection.return_value = {
+            "fields": [{"name": "chunk_id"}, {"name": "kb_id"},
+                       {"name": "dense_vector"}, {"name": "sparse_vector"}],
+        }
+        store._client.upsert.return_value = {"upsert_count": 1}
+        written = store.upsert([{"chunk_id": "ck", "kb_id": "kb", "dense_vector": [1.0],
+                                 "sparse_vector": {3: 0.5}}])
+        self.assertEqual(written, 1)
+        row = store._client.upsert.call_args.kwargs["data"][0]
+        self.assertEqual(row["sparse_vector"], {3: 0.5})
+
+        store._client.search.side_effect = [
+            [[{"entity": {"chunk_id": "ck-dense"}, "distance": 0.8}]],
+            [[{"entity": {"chunk_id": "ck-sparse"}, "distance": 12.0}]],
+        ]
+        with patch("app.integrations.vectorstores.milvus.generate_query_embedding",
+                   return_value={"dense": [0.1, 0.2], "sparse": {7: 0.9}}):
+            routes = store.search_routes(db=Mock(), query="q", top_k=5, kb_ids=["kb"])
+        self.assertEqual(set(routes), {"dense", "sparse"})
+        self.assertEqual(routes["dense"][0].chunk_id, "ck-dense")
+        self.assertEqual(routes["sparse"][0].chunk_id, "ck-sparse")
+        # 稀疏路必须带 kb_id 过滤，避免越权召回
+        self.assertIn("kb_id in", store._client.search.call_args.kwargs["filter"])
 
     def test_mineru_poll_stops_on_repeated_server_errors(self):
         parser = MinerUParser(poll_interval=1, poll_timeout=1)

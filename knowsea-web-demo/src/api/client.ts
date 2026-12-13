@@ -3,9 +3,13 @@
  *
  * 后端错误结构是 { error: { code, message, details }, request_id }，
  * 这里把它转成前端的 ApiError，页面只处理一种异常即可。
+ *
+ * 令牌由 stores/auth 管理，请求时自动带上；收到 401 时清掉本地登录态。
  */
 
 export const API_PREFIX = '/api/v1'
+
+const TOKEN_KEY = 'knowsea_token'
 
 export class ApiError extends Error {
   constructor(
@@ -22,6 +26,13 @@ export class ApiError extends Error {
 
 interface RequestOptions extends RequestInit {
   query?: Record<string, string | number | undefined>
+  /** 登录接口本身不带令牌，避免用过期令牌换新令牌 */
+  anonymous?: boolean
+}
+
+function authHeaders(): Record<string, string> {
+  const token = localStorage.getItem(TOKEN_KEY)
+  return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
 function buildUrl(path: string, query?: RequestOptions['query']): string {
@@ -36,13 +47,14 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { query, headers, ...rest } = options
+  const { query, headers, anonymous, ...rest } = options
   let response: Response
   try {
     response = await fetch(buildUrl(path, query), {
       ...rest,
       headers: {
         ...(rest.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+        ...(anonymous ? {} : authHeaders()),
         ...(headers || {}),
       },
     })
@@ -53,6 +65,14 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   const data = await response.json().catch(() => ({}))
 
   if (!response.ok) {
+    if (response.status === 401 && !anonymous) {
+      // 令牌失效：清掉本地登录态，让路由守卫把用户送回登录页
+      localStorage.removeItem(TOKEN_KEY)
+      localStorage.removeItem('knowsea_user')
+      if (!location.hash.startsWith('#/login')) {
+        location.hash = '#/login'
+      }
+    }
     const error = (data as any)?.error || {}
     throw new ApiError(
       response.status,
@@ -75,6 +95,15 @@ export function get<T>(path: string, query?: RequestOptions['query']): Promise<T
 
 export function postForm<T>(path: string, body: FormData): Promise<T> {
   return request<T>(path, { method: 'POST', body })
+}
+
+/** 登录：不带令牌，拿到后再写入本地存储 */
+export function login<T>(username: string, password: string): Promise<T> {
+  return request<T>('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+    anonymous: true,
+  })
 }
 
 /** 探活：Vite 会把 /health 也代理到后端 */

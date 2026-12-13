@@ -47,3 +47,46 @@ def upload_file_to_minio(
     )
     logger.info("文件已写入 MinIO：%s/%s", bucket, object_name)
     return f"{bucket}/{object_name}"
+
+
+def upload_bytes_to_minio(
+    payload: bytes,
+    object_name: str,
+    content_type: str = "application/octet-stream",
+) -> str:
+    """把内存字节写入 MinIO（解析出的图片没有本地文件），返回 `bucket/object_name`。"""
+    client = get_minio_client()
+    if client is None:
+        raise RuntimeError("MinIO 未配置：请检查 MINIO_ENDPOINT")
+
+    bucket = settings.minio_bucket_name or "knowledge-base-files"
+    if not client.bucket_exists(bucket):
+        client.make_bucket(bucket)
+        logger.info("MinIO 桶已创建：%s", bucket)
+
+    import io
+
+    client.put_object(
+        bucket_name=bucket,
+        object_name=object_name,
+        data=io.BytesIO(payload),
+        length=len(payload),
+        content_type=content_type,
+    )
+    return f"{bucket}/{object_name}"
+
+
+def read_object_from_minio(object_uri: str) -> bytes:
+    """按 `bucket/object_name` 读取对象字节；对象名里的斜杠按原样保留。"""
+    client = get_minio_client()
+    if client is None:
+        raise RuntimeError("MinIO 未配置：请检查 MINIO_ENDPOINT")
+    bucket, _, object_name = object_uri.partition("/")
+    if not bucket or not object_name:
+        raise ValueError("对象地址格式应为 bucket/object_name")
+    response = client.get_object(bucket, object_name)
+    try:
+        return response.read()
+    finally:
+        response.close()
+        response.release_conn()

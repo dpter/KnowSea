@@ -9,7 +9,9 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -32,9 +34,31 @@ class TimestampMixin:
     )
 
 
+class User(TimestampMixin, Base):
+    """用户：登录身份与可见范围。
+
+    可见范围在检索阶段就下推到查询条件，越权切片不会进入候选集，
+    更不会进入大模型上下文。
+    """
+
+    __tablename__ = "users"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "用户表：登录身份、角色与可见范围"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="用户ID")
+    username: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True, comment="登录名"
+    )
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False, comment="口令散列")
+    display_name: Mapped[Optional[str]] = mapped_column(String(64), comment="显示名")
+    department: Mapped[Optional[str]] = mapped_column(String(64), comment="所属部门")
+    role: Mapped[str] = mapped_column(String(20), default="user", comment="角色：admin管理员/user普通用户")
+    kb_ids: Mapped[list] = mapped_column(JSON, default=list, comment="可见知识库ID列表；普通用户为空表示无权限")
+    security_levels: Mapped[list] = mapped_column(JSON, default=list, comment="可见密级列表，如公开/内部")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, comment="是否启用")
+
+
 class KnowledgeBase(TimestampMixin, Base):
     """知识库：按业务域隔离的知识集合。"""
-
     __tablename__ = "knowledge_bases"
     __table_args__ = {**TABLE_OPTIONS, "comment": "知识库表：按业务域隔离，配置关联的检索与生成模型"}
 
@@ -81,6 +105,7 @@ class Document(TimestampMixin, Base):
     active_revision: Mapped[Optional[str]] = mapped_column(String(64))
     active_job_id: Mapped[Optional[str]] = mapped_column(String(64))
     content_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="文件SHA-256，用于去重")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0, comment="原件字节数")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, comment="切片数量")
 
     knowledge_base: Mapped[KnowledgeBase] = relationship(back_populates="documents")
@@ -103,6 +128,8 @@ class Chunk(TimestampMixin, Base):
     block_order: Mapped[Optional[int]] = mapped_column(Integer)
     block_type: Mapped[Optional[str]] = mapped_column(String(20))
     search_text: Mapped[Optional[str]] = mapped_column(Text)
+    retrieval_note: Mapped[Optional[str]] = mapped_column(Text, comment="机器生成的检索辅助说明（如图文摘要），不改引用原文")
+    image_refs: Mapped[list] = mapped_column(JSON, default=list, comment="本切片关联的图片引用，JSON数组")
     page_no: Mapped[Optional[int]] = mapped_column(Integer, comment="页码，用于溯源定位")
     section_path: Mapped[Optional[str]] = mapped_column(String(255), comment="章节路径，如 3.2 点检流程")
     tags: Mapped[list] = mapped_column(JSON, default=list, comment="切片标签，JSON数组")
@@ -165,6 +192,8 @@ class ChatMessage(TimestampMixin, Base):
     token: Mapped[int] = mapped_column(Integer, default=0, comment="消耗token数")
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, comment="响应时延（毫秒）")
     confidence: Mapped[float] = mapped_column(Float, default=0.0, comment="接地置信度，低于阈值触发拒答")
+    trace: Mapped[list] = mapped_column(JSON, default=list, comment="本次问答的真实执行轨迹")
+    refuse_reason: Mapped[Optional[str]] = mapped_column(String(64), comment="拒答原因")
     feedback: Mapped[Optional[str]] = mapped_column(String(20), comment="用户反馈：like赞/dislike踩等")
 
     session: Mapped[ChatSession] = relationship(back_populates="messages")
@@ -230,4 +259,12 @@ class EvaluationRun(TimestampMixin, Base):
     recall_at_5: Mapped[float] = mapped_column(Float, default=0.0, comment="Recall@5 召回率")
     mrr: Mapped[float] = mapped_column(Float, default=0.0, comment="MRR 平均倒数排名")
     groundedness: Mapped[float] = mapped_column(Float, default=0.0, comment="答案接地率，防幻觉指标")
+    hit_rate: Mapped[float] = mapped_column(Float, default=0.0, comment="命中率：至少召回一条期望文档的用例占比")
+    answer_relevancy: Mapped[float] = mapped_column(Float, default=0.0, comment="答案相关性：是否切题")
+    context_precision: Mapped[float] = mapped_column(Float, default=0.0, comment="上下文精确率：召回内容是否干净")
+    context_recall: Mapped[float] = mapped_column(Float, default=0.0, comment="上下文召回率：证据是否覆盖期望答案")
+    refusal_accuracy: Mapped[float] = mapped_column(Float, default=0.0, comment="边界题拒答准确率")
+    case_count: Mapped[int] = mapped_column(Integer, default=0, comment="参与评测的用例数")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, comment="评测总耗时")
+    details: Mapped[list] = mapped_column(JSON, default=list, comment="逐用例明细，JSON数组")
     status: Mapped[str] = mapped_column(String(20), default="completed", comment="状态：running/completed/failed")

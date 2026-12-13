@@ -3,6 +3,9 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.api.deps import current_scope
+from app.core.auth import AccessScope
+from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import get_db
 from app.db.models import ChatMessage, ChatSession, Feedback
 from app.schemas.chat import ChatRequest, ChatResponse, FeedbackCreate
@@ -11,28 +14,51 @@ from app.services.chat import chat, create_feedback
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 
+def _owns(scope: AccessScope, session: ChatSession) -> bool:
+    """管理员可看全部；普通用户只能看自己的会话。"""
+    return scope.is_admin or session.user == scope.username
+
+
 @router.post("/completions", response_model=ChatResponse, summary="问答（含引用与拒答）")
-def completions(payload: ChatRequest, db: Session = Depends(get_db)):
-    return chat(db, payload)
+def completions(
+    payload: ChatRequest,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    return chat(db, payload, access=scope)
 
 
 @router.get("/sessions", summary="会话列表")
-def list_sessions(db: Session = Depends(get_db)):
-    sessions = db.query(ChatSession).order_by(ChatSession.created_at.desc()).all()
+def list_sessions(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    query = db.query(ChatSession)
+    if not scope.is_admin:
+        query = query.filter(ChatSession.user == scope.username)
+    sessions = query.order_by(ChatSession.created_at.desc()).all()
     return [{"id": s.id, "title": s.title, "user": s.user, "kb_id": s.kb_id} for s in sessions]
 
 
 @router.get("/sessions/{session_id}/messages", summary="会话消息")
-def list_messages(session_id: str, db: Session = Depends(get_db)):
-    if not db.get(ChatSession, session_id):
-        from app.core.errors import NotFoundError
+def list_messages(
+    session_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    session = db.get(ChatSession, session_id)
+    if not session:
         raise NotFoundError("session", session_id)
+    if not _owns(scope, session):
+        raise ForbiddenError("无权查看该会话")
     msgs = db.query(ChatMessage).filter(ChatMessage.session_id == session_id).all()
     return [
         {
             "id": m.id, "role": m.role, "content": m.content,
             "citations": m.citations, "model": m.model,
             "token": m.token, "latency_ms": m.latency_ms,
+            "confidence": m.confidence, "trace": m.trace or [],
+            "refuse_reason": m.refuse_reason,
             "feedback": m.feedback,
         }
         for m in msgs
@@ -40,14 +66,30 @@ def list_messages(session_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/feedback", status_code=201, summary="提交反馈（只记录，不改知识）")
-def submit_feedback(payload: FeedbackCreate, db: Session = Depends(get_db)):
+def submit_feedback(
+    payload: FeedbackCreate,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    if payload.session_id:
+        session = db.get(ChatSession, payload.session_id)
+        if session and not _owns(scope, session):
+            raise ForbiddenError("无权对该会话提交反馈")
     item = create_feedback(db, payload)
     return {"id": item.id, "status": item.status, "priority": item.priority}
 
 
 @router.get("/feedback", summary="反馈列表（待复核队列）")
-def list_feedback(db: Session = Depends(get_db)):
-    items = db.query(Feedback).order_by(Feedback.created_at.desc()).all()
+def list_feedback(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    query = db.query(Feedback)
+    if not scope.is_admin:
+        # 普通用户只看自己可见知识库的反馈
+        if scope.kb_ids is not None:
+            query = query.filter(Feedback.kb_id.in_(scope.kb_ids or [""]))
+    items = query.order_by(Feedback.created_at.desc()).all()
     return [
         {
             "id": f.id, "source": f.source, "question": f.question,

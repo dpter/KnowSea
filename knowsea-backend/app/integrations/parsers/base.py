@@ -14,6 +14,14 @@ class ParsedBlock:
     block_type: str = "text"  # text / table / image
     image_ref: str | None = None
     retrieval_note: str | None = None
+    # 一个块里可能有多张图（表格单元格、图注），解析器统一收集
+    image_refs: list[str] = field(default_factory=list)
+
+    def all_image_refs(self) -> list[str]:
+        refs = list(self.image_refs)
+        if self.image_ref and self.image_ref not in refs:
+            refs.insert(0, self.image_ref)
+        return refs
 
 
 @dataclass

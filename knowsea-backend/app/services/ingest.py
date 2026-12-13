@@ -80,6 +80,8 @@ def process_document(job_id: str, document_id: str) -> None:
                     code, message = f"{job.stage.upper()}_TIMEOUT", "处理超时，请稍后重试"
                 else:
                     code, message = f"{job.stage.upper()}_FAILED", "处理失败，请联系管理员查看任务日志"
+                    # 未知异常必须留痕，否则线上只能看到一句泛化提示，无法定位
+                    logger.exception("入库任务失败：job=%s doc=%s stage=%s", job_id, document_id, job.stage)
                 # Do not put presigned URLs, local paths, or provider responses in API errors.
                 failure = f"处理失败：{message}（{code}）"
                 if run:

@@ -1,9 +1,11 @@
-"""工作台指标聚合接口：给前端核心看板提供真实数据（练手版从本库统计）。"""
+"""工作台指标聚合接口：给前端核心看板提供真实数据（从本库统计）。"""
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.deps import require_admin
+from app.core.auth import AccessScope
 from app.core.config import settings
 from app.db.base import get_db
 from app.db.models import ChatMessage, Chunk, Document, Feedback, KnowledgeBase
@@ -13,7 +15,10 @@ router = APIRouter(prefix="/workbench", tags=["workbench"])
 
 
 @router.get("/overview", summary="核心看板指标")
-def overview(db: Session = Depends(get_db)) -> dict:
+def overview(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(require_admin),
+) -> dict:
     kb_count = db.scalar(func.count(KnowledgeBase.id)) or 0
     doc_count = db.scalar(func.count(Document.id)) or 0
     chunk_count = db.scalar(select(func.count(Chunk.id)).select_from(Chunk).join(Document).where(published_chunk())) or 0

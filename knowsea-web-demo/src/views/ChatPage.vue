@@ -6,7 +6,7 @@ import { iconMap } from '@/data/menu'
 import { chatApi } from '@/api'
 import { checkBackend } from '@/api/client'
 
-interface Citation { doc: string; loc: string; quote: string; score: string }
+interface Citation { doc: string; loc: string; quote: string; score: string; images?: string[] }
 interface TraceStep { name: string; detail: string; cost: string }
 interface Message {
   id: number
@@ -137,6 +137,7 @@ async function send(question?: string) {
       loc: c.loc,
       quote: c.content,
       score: c.score.toFixed(2),
+      images: c.images || [],
     }))
     msg.trace = result.trace.map(t => ({ name: t.stage, detail: t.detail, cost: `${t.cost_ms}ms` }))
   } catch (e) {
@@ -201,6 +202,10 @@ async function selectSession(session: { id: number | string; title: string }) {
       time: fmtTime(m.created_at),
       citations: (m.citations || []).map((c: any) => ({
         doc: c.document_title, loc: c.loc, quote: c.content, score: String(c.score),
+        images: c.images || [],
+      })),
+      trace: (m.trace || []).map((t: any) => ({
+        name: t.stage, detail: t.detail, cost: `${t.cost_ms}ms`,
       })),
       feedback: m.feedback,
     }))
@@ -211,7 +216,18 @@ async function selectSession(session: { id: number | string; title: string }) {
 }
 
 function fmtTime(value?: string) {
-  return value ? String(value).replace('T', ' ').slice(11, 16) : now()
+  if (!value) return now()
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? String(value)
+    : date.toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+/** <img> 无法带请求头，图片接口支持用查询参数传令牌 */
+function imgUrl(path: string) {
+  const token = localStorage.getItem('knowsea_token') || ''
+  if (!token || !path.startsWith('/')) return path
+  return `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
 }
 
 onMounted(async () => {
@@ -309,6 +325,10 @@ const activeQuestion = computed(() => {
                       <el-icon><component :is="iconMap.Document" /></el-icon>
                       <span>{{ c.doc }}</span>
                       <small>{{ c.loc }}</small>
+                    </div>
+                    <div v-for="(c, i) in m.citations" :key="`img-${i}`" class="citation-images">
+                      <img v-for="src in c.images || []" :key="src" :src="imgUrl(src)" :alt="`${c.doc} ${c.loc}`"
+                        class="citation-image" loading="lazy" />
                     </div>
                   </div>
                 </template>

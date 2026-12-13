@@ -50,6 +50,18 @@ class BadRequestError(APIError):
         super().__init__(status_code=status.HTTP_400_BAD_REQUEST, code=code, message=message)
 
 
+class UnauthorizedError(APIError):
+    """未认证或凭证无效。鉴权失败必须拒绝访问，不能降级成匿名。"""
+
+    def __init__(self, message: str = "未登录或登录已过期", code: str = "UNAUTHORIZED") -> None:
+        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, code=code, message=message)
+
+
+class ForbiddenError(APIError):
+    def __init__(self, message: str = "没有访问权限", code: str = "FORBIDDEN") -> None:
+        super().__init__(status_code=status.HTTP_403_FORBIDDEN, code=code, message=message)
+
+
 def _request_id(request: Request) -> str:
     return getattr(request.state, "request_id", "unknown")
 

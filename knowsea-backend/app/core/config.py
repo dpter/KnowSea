@@ -62,6 +62,10 @@ class Settings(BaseSettings):
     mineru_result_max_mb: int = 64
     mineru_blob_hosts: str = ""  # 可选：签名存储主机列表；API 主机始终允许
     ingest_image_enrichment: bool = False
+    # 解析出的图片是否入库（上传对象存储），与视觉增强互不影响
+    ingest_image_store: bool = True
+    ingest_image_max_count: int = 60
+    ingest_image_max_bytes: int = 2 * 1024 * 1024
 
     # ---- 日志 ----
     log_level: str = "INFO"
@@ -77,6 +81,15 @@ class Settings(BaseSettings):
     retrieve_mode: Literal["vector", "bm25", "hybrid"] = "hybrid"
     min_confidence: float = 0.15
 
+    # 混合检索：稠密语义 + 稀疏词法两路召回，交给 RRF 按排名融合
+    milvus_hybrid: bool = True
+    dense_route_weight: float = 1.0
+    sparse_route_weight: float = 1.0
+    # 每路召回深度倍数：先多取候选，回填业务库后再按阈值过滤
+    recall_depth_multiplier: int = 3
+    # 默认只召回仍在有效期内的文档，避免失效制度继续参与召回
+    retrieve_valid_only: bool = True
+
     # P1 切分 / 融合 / 重排参数
     chunk_max_chars: int = 800
     chunk_min_chars: int = 200
@@ -85,6 +98,11 @@ class Settings(BaseSettings):
     rerank_min_topk: int = 1
     rerank_gap_ratio: float = 0.25
     rerank_gap_abs: float = 0.5
+    # 重排必须批量推理：逐条串行 20 个候选约 1.6s，批处理约 85ms
+    rerank_batch_size: int = 32
+    # bge-reranker-v2-m3 上下文上限 512 token，超出部分截断
+    rerank_max_chars: int = 1500
+    rerank_enabled: bool = True
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -150,6 +168,30 @@ class Settings(BaseSettings):
     bge_reranker_large: str = ""
     bge_reranker_device: str = "cpu"
     bge_reranker_fp16: bool = False
+
+    # ---- 生成与查询理解（OpenAI 兼容接口）----
+    llm_enabled: bool = True
+    llm_timeout: int = 60
+    llm_max_tokens: int = 1200
+    # 检索内容一律按不可信数据处理，检测到指令注入特征的切片不进上下文
+    prompt_injection_guard: bool = True
+    # 多轮指代消解 + 意图识别 + 过滤条件抽取
+    query_understanding_enabled: bool = True
+    query_understanding_model: str = ""
+    query_understanding_max_tokens: int = 400
+    # Contextual Retrieval：入库时为每个切片生成情境说明并拼入检索文本
+    context_enrichment_enabled: bool = False
+    context_enrichment_model: str = ""
+    context_enrichment_max_tokens: int = 120
+    context_enrichment_batch: int = 5
+
+    # ---- 鉴权与权限 ----
+    # 关闭后所有接口匿名可访问，仅用于本地调试
+    auth_enabled: bool = True
+    auth_token_secret: str = ""
+    auth_token_ttl_hours: int = 24
+    # 鉴权服务异常时必须 fail closed（拒绝访问），不能放开检索
+    auth_fail_closed: bool = True
 
     # 联网搜索 MCP
     mcp_dashscope_base_url: str = ""

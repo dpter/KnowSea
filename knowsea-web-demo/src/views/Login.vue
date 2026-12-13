@@ -19,19 +19,19 @@ const rules = {
 }
 
 function handleLogin() {
-  formRef.value?.validate((valid: boolean) => {
+  formRef.value?.validate(async (valid: boolean) => {
     if (!valid) return
     loading.value = true
-    setTimeout(() => {
-      if (auth.login(form.username, form.password)) {
-        ElMessage.success('登录成功，欢迎使用知海 KnowSea')
-        const redirect = route.query.redirect as string
-        router.push(redirect && redirect.startsWith('/') ? redirect : homePath)
-      } else {
-        ElMessage.error('账号或密码错误，演示账号：admin / admin')
-      }
+    try {
+      await auth.login(form.username, form.password)
+      ElMessage.success('登录成功，欢迎使用知海 KnowSea')
+      const redirect = route.query.redirect as string
+      router.push(redirect && redirect.startsWith('/') ? redirect : homePath)
+    } catch (e: any) {
+      ElMessage.error(e?.message || '登录失败，请检查账号密码或确认后端已启动')
+    } finally {
       loading.value = false
-    }, 500)
+    }
   })
 }
 </script>
@@ -86,7 +86,7 @@ function handleLogin() {
         </el-form>
         <div class="demo-tip">
           <el-tag type="info" effect="light">演示账号</el-tag>
-          <span>admin / admin（已自动填充，可直接登录）</span>
+          <span>admin / admin（全部权限）· operator / operator123（仅客服库，用于验证权限裁剪）</span>
         </div>
       </div>
     </div>

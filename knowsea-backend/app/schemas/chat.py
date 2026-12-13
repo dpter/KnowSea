@@ -22,6 +22,7 @@ class Citation(BaseModel):
     loc: str
     score: float
     content: str
+    images: list[str] = Field(default_factory=list, description="该引用关联的图片地址")
 
 
 class TraceStep(BaseModel):

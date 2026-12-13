@@ -13,7 +13,16 @@ import type { PageConfig, TableSection, StatsSection } from './pageTypes'
 
 type Row = Record<string, any>
 
-const fmtTime = (v?: string | null) => (v ? v.replace('T', ' ').slice(0, 16) : '—')
+/** API 返回带 Z 的 UTC 时间；按浏览器本地时区显示，不再直接截字符串。 */
+const fmtTime = (v?: string | null) => {
+  if (!v) return '—'
+  const date = new Date(v)
+  if (Number.isNaN(date.getTime())) return v
+  return date.toLocaleString('zh-CN', {
+    hour12: false, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit',
+  })
+}
 
 const kbNames: Record<string, string> = {
   'kb-customer-faq': '客服 FAQ 库',

@@ -134,3 +134,39 @@ def seed_all(db: Session) -> None:
                          recall_at_5=0.924, mrr=0.846, groundedness=0.924))
 
     db.commit()
+
+
+def seed_users(db: Session) -> None:
+    """幂等创建演示账号。
+
+    admin 可见全部；operator 只可见客服 FAQ 库与公开/内部密级，用于验证权限裁剪。
+    口令仅用于本地演示，生产环境必须改掉。
+    """
+    from sqlalchemy import select
+
+    from app.core.auth import hash_password
+    from app.db.models import User
+
+    accounts = [
+        dict(username="admin", password="admin", display_name="系统管理员",
+             department="信息技术部", role="admin", kb_ids=[], security_levels=[]),
+        dict(username="operator", password="operator123", display_name="客服专员",
+             department="客服部", role="user", kb_ids=["kb-customer-faq"],
+             security_levels=["公开", "内部"]),
+    ]
+    for account in accounts:
+        exists = db.scalar(select(User).where(User.username == account["username"]))
+        if exists:
+            continue
+        db.add(User(
+            id=f"usr-{account['username']}",
+            username=account["username"],
+            password_hash=hash_password(account["password"]),
+            display_name=account["display_name"],
+            department=account["department"],
+            role=account["role"],
+            kb_ids=account["kb_ids"],
+            security_levels=account["security_levels"],
+            is_active=True,
+        ))
+    db.commit()

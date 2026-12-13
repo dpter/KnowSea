@@ -39,6 +39,26 @@ export interface DocumentItem {
   updated_at: string
 }
 
+export interface RecentUpload {
+  id: string
+  kb_id: string
+  kb_name: string
+  title: string
+  file_size: number
+  content_hash?: string | null
+  status: string
+  chunk_count: number
+  uploader?: string | null
+  created_at: string
+  updated_at: string
+  job_id?: string | null
+  job_status?: string | null
+  job_stage?: string | null
+  job_error_code?: string | null
+  job_error_message?: string | null
+  job_attempt: number
+}
+
 export interface Chunk {
   id: string
   document_id: string
@@ -125,6 +145,7 @@ export interface Citation {
   loc: string
   score: number
   content: string
+  images?: string[]
 }
 
 export interface TraceStep {

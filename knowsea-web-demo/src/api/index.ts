@@ -3,7 +3,7 @@
 import { get, post, postForm } from './client'
 import type {
   ChatResult, DocumentItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
-  IngestJob, KnowledgeBase, Page, SearchResult, UploadCapabilities,
+  IngestJob, KnowledgeBase, Page, RecentUpload, SearchResult, UploadCapabilities,
 } from './types'
 
 export const knowledgeApi = {
@@ -26,6 +26,8 @@ export const documentApi = {
 
   getLatestJob: (docId: string) => get<IngestJob | null>(`/documents/${docId}/jobs/latest`),
   getJob: (jobId: string) => get<IngestJob>(`/jobs/${jobId}`),
+  recentUploads: (params?: { kb_id?: string; limit?: number }) =>
+    get<RecentUpload[]>('/documents/recent', params),
 }
 
 export const retrievalApi = {

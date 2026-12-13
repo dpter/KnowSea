@@ -3,10 +3,12 @@ import re
 from pathlib import Path
 
 from app.integrations.parsers.base import ParsedBlock, ParsedDocument, Parser
+from app.services.tables import extract_image_refs, normalize_table
 
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
 _TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
+_HTML_TABLE_START = re.compile(r"<table\b", re.IGNORECASE)
 
 
 def markdown_blocks(text: str) -> list[ParsedBlock]:
@@ -23,7 +25,8 @@ def markdown_blocks(text: str) -> list[ParsedBlock]:
     def flush() -> None:
         content = "\n".join(buffer).strip()
         if content:
-            blocks.append(ParsedBlock(content=content, section_path=section()))
+            blocks.append(ParsedBlock(content=content, section_path=section(),
+                                      image_refs=extract_image_refs(content)))
         buffer.clear()
 
     while i < len(lines):
@@ -41,13 +44,32 @@ def markdown_blocks(text: str) -> list[ParsedBlock]:
             level = len(match[1])
             sections[:] = [(n, title) for n, title in sections if n < level]
             sections.append((level, match[2]))
+        elif _HTML_TABLE_START.search(line):
+            # MinerU 的 Markdown 用 HTML 表达表格；整段取出后转成 Markdown 表格
+            flush()
+            start = i
+            depth = 0
+            while i < len(lines):
+                depth += len(re.findall(r"<table\b", lines[i], re.IGNORECASE))
+                depth -= len(re.findall(r"</table\s*>", lines[i], re.IGNORECASE))
+                i += 1
+                if depth <= 0:
+                    break
+            html = "\n".join(lines[start:i])
+            content, _ = normalize_table(html)
+            if content.strip():
+                blocks.append(ParsedBlock(content=content, section_path=section(), block_type="table",
+                                          image_refs=extract_image_refs(html)))
+            continue
         elif "|" in line and i + 1 < len(lines) and _TABLE_RULE.match(lines[i + 1]):
             flush()
             start = i
             i += 2
             while i < len(lines) and "|" in lines[i] and lines[i].strip():
                 i += 1
-            blocks.append(ParsedBlock("\n".join(lines[start:i]), section_path=section(), block_type="table"))
+            content = "\n".join(lines[start:i])
+            blocks.append(ParsedBlock(content=content, section_path=section(), block_type="table",
+                                      image_refs=extract_image_refs(content)))
             continue
         elif not line:
             flush()

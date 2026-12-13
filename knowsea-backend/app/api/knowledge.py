@@ -7,13 +7,16 @@ import logging
 from pathlib import PurePosixPath
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.deps import current_scope
+from app.clients.minio_client import read_object_from_minio
+from app.core.auth import AccessScope
 from app.core.config import settings
-from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError
 from app.core.utils import new_id
 from app.db.base import get_db
 from app.db.models import Chunk, Document, IngestJob, KnowledgeBase
@@ -31,6 +34,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
+    RecentUploadOut,
 )
 from app.services.ingest import enqueue, process_document
 
@@ -41,6 +45,42 @@ job_router = APIRouter(prefix="/jobs", tags=["jobs"])
 logger = logging.getLogger("knowsea.knowledge")
 
 
+# ---------- 权限 ----------
+
+def _assert_kb(scope: AccessScope, kb_id: str) -> None:
+    """知识库级访问控制：不在可见范围内一律 403，不泄露内容是否存在。"""
+    if scope.is_admin or scope.kb_ids is None:
+        return
+    if kb_id not in set(scope.kb_ids):
+        raise ForbiddenError(f"无权访问知识库：{kb_id}")
+
+
+def _assert_level(scope: AccessScope, document: Document) -> None:
+    if scope.is_admin or scope.security_levels is None:
+        return
+    if document.security_level not in set(scope.security_levels):
+        raise ForbiddenError(f"无权访问 {document.security_level} 密级文档")
+
+
+def _load_document(db: Session, scope: AccessScope, document_id: str) -> Document:
+    doc = db.get(Document, document_id)
+    if not doc:
+        raise NotFoundError("document", document_id)
+    _assert_kb(scope, doc.kb_id)
+    _assert_level(scope, doc)
+    return doc
+
+
+def _chunk_out(chunk: Chunk) -> ChunkOut:
+    """切片输出附带图片访问地址，图片一律经接口读取，不暴露对象存储。"""
+    out = ChunkOut.model_validate(chunk)
+    images = []
+    for item in chunk.image_refs or []:
+        if isinstance(item, dict) and item.get("name"):
+            images.append(f"{settings.api_prefix}/documents/{chunk.document_id}/images/{item['name']}")
+    return out.model_copy(update={"images": images})
+
+
 # ---------- 知识库 ----------
 
 @kb_router.get("", response_model=Page[KnowledgeBaseOut], summary="知识库列表")
@@ -49,10 +89,13 @@ def list_kb(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
 ):
     stmt = select(KnowledgeBase)
     if keyword:
         stmt = stmt.where(KnowledgeBase.name.contains(keyword))
+    if not scope.is_admin and scope.kb_ids is not None:
+        stmt = stmt.where(KnowledgeBase.id.in_(scope.kb_ids or [""]))
     total = len(db.scalars(stmt).all())
     items = db.scalars(stmt.offset((page - 1) * size).limit(size)).all()
     return Page(items=[KnowledgeBaseOut.model_validate(i) for i in items],
@@ -60,11 +103,20 @@ def list_kb(
 
 
 @kb_router.post("", response_model=KnowledgeBaseOut, status_code=201, summary="新建知识库")
-def create_kb(payload: KnowledgeBaseCreate, db: Session = Depends(get_db)):
+def create_kb(
+    payload: KnowledgeBaseCreate,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    if not scope.is_admin:
+        raise ForbiddenError("只有管理员可以新建知识库")
     kb_id = payload.id or new_id("kb")
     if db.get(KnowledgeBase, kb_id):
         raise ConflictError(f"知识库 ID 已存在：{kb_id}", code="KB_ID_EXISTS")
-    kb = KnowledgeBase(id=kb_id, status="active", **payload.model_dump(exclude={"id"}))
+    data = payload.model_dump(exclude={"id"})
+    if not data.get("owner"):
+        data["owner"] = scope.username or None
+    kb = KnowledgeBase(id=kb_id, status="active", **data)
     db.add(kb)
     db.commit()
     db.refresh(kb)
@@ -78,7 +130,12 @@ def upload_capabilities():
 
 
 @kb_router.get("/{kb_id}", response_model=KnowledgeBaseOut, summary="知识库详情")
-def get_kb(kb_id: str, db: Session = Depends(get_db)):
+def get_kb(
+    kb_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    _assert_kb(scope, kb_id)
     kb = db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("knowledge_base", kb_id)
@@ -86,7 +143,14 @@ def get_kb(kb_id: str, db: Session = Depends(get_db)):
 
 
 @kb_router.patch("/{kb_id}", response_model=KnowledgeBaseOut, summary="更新知识库")
-def update_kb(kb_id: str, payload: KnowledgeBaseUpdate, db: Session = Depends(get_db)):
+def update_kb(
+    kb_id: str,
+    payload: KnowledgeBaseUpdate,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    if not scope.is_admin:
+        raise ForbiddenError("只有管理员可以修改知识库")
     kb = db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("knowledge_base", kb_id)
@@ -103,19 +167,29 @@ def list_documents(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
 ):
+    _assert_kb(scope, kb_id)
     if not db.get(KnowledgeBase, kb_id):
         raise NotFoundError("knowledge_base", kb_id)
     stmt = select(Document).where(Document.kb_id == kb_id)
+    if not scope.is_admin and scope.security_levels is not None:
+        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
     items = db.scalars(stmt.offset((page - 1) * size).limit(size)).all()
-    total = db.scalar(select(func.count()).select_from(Document).where(Document.kb_id == kb_id))
+    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     return Page(items=[DocumentOut.model_validate(i) for i in items],
                 total=total or 0, page=page, size=size)
 
 
 @kb_router.post("/{kb_id}/documents", response_model=DocumentOut, status_code=201,
                 summary="仅登记文档元数据，不创建解析任务")
-def create_document(kb_id: str, payload: DocumentCreate, db: Session = Depends(get_db)):
+def create_document(
+    kb_id: str,
+    payload: DocumentCreate,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    _assert_kb(scope, kb_id)
     if not db.get(KnowledgeBase, kb_id):
         raise NotFoundError("knowledge_base", kb_id)
     doc_id = payload.id or new_id("doc")
@@ -143,12 +217,16 @@ def upload_documents(
     version: str = Form("V1.0", max_length=32),
     valid_to: Optional[str] = Form(None, max_length=16),
     db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
 ):
+    _assert_kb(scope, kb_id)
     kb = db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("knowledge_base", kb_id)
     if kb.status != "active":
         raise ConflictError("知识库未启用", code="KB_NOT_ACTIVE")
+    # 上传人取认证态，不信任表单里传来的 uploader
+    uploader = scope.username or uploader
     if len(files) > settings.max_upload_files:
         raise BadRequestError("超过单批文件数限制", code="TOO_MANY_FILES")
     batch_limit = settings.max_upload_batch_mb * BUFFER_SIZE
@@ -191,7 +269,7 @@ def upload_documents(
             doc = Document(id=document_id, kb_id=kb_id, title=filename, source_type="upload",
                 source_uri=str(path), version=version, valid_to=valid_to, status="uploaded",
                 department=department, security_level=security_level, tags=tag_list, uploader=uploader,
-                content_hash=digest, managed_hash=digest, chunk_count=0)
+                content_hash=digest, managed_hash=digest, file_size=size, chunk_count=0)
             db.add(doc)
             try:
                 job = enqueue(db, doc, uploader)
@@ -231,19 +309,78 @@ def upload_documents(
 
 # ---------- 文档 ----------
 
+@doc_router.get("/recent", response_model=list[RecentUploadOut], summary="最近上传记录")
+def recent_uploads(
+    kb_id: Optional[str] = Query(None, description="不传表示全部可见知识库"),
+    limit: int = Query(10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    """按上传时间倒序返回文档及其最新任务状态。
+
+    文档列表接口面向管理，没有保证顺序；页面上的"最近上传"必须使用这个接口，
+    否则取到的是数据库物理顺序，会随重试和元数据更新漂移。
+    """
+    stmt = select(Document, KnowledgeBase.name).join(KnowledgeBase, Document.kb_id == KnowledgeBase.id)
+    if kb_id:
+        _assert_kb(scope, kb_id)
+        stmt = stmt.where(Document.kb_id == kb_id)
+    elif not scope.is_admin and scope.kb_ids is not None:
+        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    if not scope.is_admin and scope.security_levels is not None:
+        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
+    if not scope.is_admin and scope.departments is not None:
+        stmt = stmt.where(Document.department.in_(scope.departments or [""]))
+
+    rows = db.execute(
+        stmt.order_by(Document.created_at.desc(), Document.id.desc()).limit(limit)
+    ).all()
+    if not rows:
+        return []
+
+    # 一次查出这些文档的最新任务，避免逐行查询
+    doc_ids = [document.id for document, _ in rows]
+    jobs: dict[str, IngestJob] = {}
+    for job in db.scalars(select(IngestJob).where(IngestJob.document_id.in_(doc_ids))
+                          .order_by(IngestJob.created_at.desc(), IngestJob.id.desc())).all():
+        jobs.setdefault(job.document_id, job)
+
+    result = []
+    for document, kb_name in rows:
+        job = jobs.get(document.id)
+        result.append(RecentUploadOut(
+            id=document.id, kb_id=document.kb_id, kb_name=kb_name,
+            title=document.title, file_size=document.file_size or 0,
+            content_hash=document.content_hash, status=document.status,
+            chunk_count=document.chunk_count, uploader=document.uploader,
+            created_at=document.created_at, updated_at=document.updated_at,
+            job_id=job.id if job else None,
+            job_status=job.status if job else None,
+            job_stage=job.stage if job else None,
+            job_error_code=job.error_code if job else None,
+            job_error_message=job.error_message if job else None,
+            job_attempt=job.attempt if job else 0,
+        ))
+    return result
+
+
 @doc_router.get("/{document_id}", response_model=DocumentOut, summary="文档详情")
-def get_document(document_id: str, db: Session = Depends(get_db)):
-    doc = db.get(Document, document_id)
-    if not doc:
-        raise NotFoundError("document", document_id)
-    return DocumentOut.model_validate(doc)
+def get_document(
+    document_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    return DocumentOut.model_validate(_load_document(db, scope, document_id))
 
 
 @doc_router.patch("/{document_id}", response_model=DocumentOut, summary="更新文档元数据")
-def update_document(document_id: str, payload: DocumentUpdate, db: Session = Depends(get_db)):
-    doc = db.get(Document, document_id)
-    if not doc:
-        raise NotFoundError("document", document_id)
+def update_document(
+    document_id: str,
+    payload: DocumentUpdate,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    doc = _load_document(db, scope, document_id)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(doc, key, value)
     db.commit()
@@ -252,19 +389,56 @@ def update_document(document_id: str, payload: DocumentUpdate, db: Session = Dep
 
 
 @doc_router.get("/{document_id}/chunks", response_model=list[ChunkOut], summary="文档切片")
-def list_chunks(document_id: str, db: Session = Depends(get_db)):
-    if not db.get(Document, document_id):
-        raise NotFoundError("document", document_id)
+def list_chunks(
+    document_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    _load_document(db, scope, document_id)
     chunks = db.scalars(select(Chunk).join(Document).where(Chunk.document_id == document_id, published_chunk())
                         .order_by(Chunk.block_order, Chunk.id)).all()
-    return [ChunkOut.model_validate(c) for c in chunks]
+    return [_chunk_out(c) for c in chunks]
+
+
+@doc_router.get("/{document_id}/images/{image_name}", summary="读取文档解析出的图片")
+def get_document_image(
+    document_id: str,
+    image_name: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    """按切片里登记的图片名返回字节。
+
+    不接受任意对象路径：只能取该文档切片里记录过的图片，避免越权读取对象存储。
+    """
+    _load_document(db, scope, document_id)
+    object_uri = ""
+    for refs in db.scalars(select(Chunk.image_refs).where(Chunk.document_id == document_id)).all():
+        for item in refs or []:
+            if isinstance(item, dict) and item.get("name") == image_name:
+                object_uri = str(item.get("object_uri") or "")
+                break
+        if object_uri:
+            break
+    if not object_uri:
+        raise NotFoundError("image", image_name)
+    try:
+        payload = read_object_from_minio(object_uri)
+    except Exception as exc:
+        logger.warning("读取图片失败：%s", type(exc).__name__)
+        raise NotFoundError("image", image_name)
+    media_type = "image/png" if image_name.lower().endswith(".png") else "image/jpeg"
+    return Response(content=payload, media_type=media_type,
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 
 @doc_router.get("/{document_id}/jobs/latest", response_model=JobOut | None, summary="文档最新入库任务")
-def latest_document_job(document_id: str, db: Session = Depends(get_db)):
-    doc = db.get(Document, document_id)
-    if not doc:
-        raise NotFoundError("document", document_id)
+def latest_document_job(
+    document_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    doc = _load_document(db, scope, document_id)
     if doc.active_job_id:
         job = db.get(IngestJob, doc.active_job_id)
         if job and job.document_id == document_id:
@@ -279,10 +453,9 @@ def retry_document(
     document_id: str,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
 ):
-    doc = db.get(Document, document_id)
-    if not doc:
-        raise NotFoundError("document", document_id)
+    doc = _load_document(db, scope, document_id)
     managed_path(doc)
     job = enqueue(db, doc, doc.uploader)
     db.commit()
@@ -294,10 +467,16 @@ def retry_document(
 # ---------- 任务 ----------
 
 @job_router.get("/{job_id}", response_model=JobOut, summary="任务状态")
-def get_job(job_id: str, db: Session = Depends(get_db)):
+def get_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
     job = db.get(IngestJob, job_id)
     if not job:
         raise NotFoundError("job", job_id)
+    if job.document_id:
+        _load_document(db, scope, job.document_id)
     return JobOut.model_validate(job)
 
 
@@ -306,6 +485,7 @@ def retry_job(
     job_id: str,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
 ):
     job = db.get(IngestJob, job_id)
     if not job:
@@ -314,9 +494,7 @@ def retry_job(
         raise ConflictError("只有失败或已取消的任务可以重试", code="JOB_NOT_RETRYABLE")
     if not job.document_id:
         raise ConflictError("任务未关联文档，无法重试", code="JOB_NO_DOCUMENT")
-    doc = db.get(Document, job.document_id)
-    if doc is None:
-        raise NotFoundError("document", job.document_id)
+    doc = _load_document(db, scope, job.document_id)
     managed_path(doc)
     enqueue(db, doc, job.operator, job=job)
     db.commit()

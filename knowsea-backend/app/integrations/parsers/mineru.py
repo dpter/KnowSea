@@ -26,6 +26,13 @@ import httpx
 from app.core.config import settings
 from app.integrations.parsers.stub import markdown_blocks
 from app.integrations.parsers.base import ParsedBlock, ParsedDocument, Parser
+from app.services.tables import extract_image_refs, normalize_table
+
+# 版面装饰类条目：页眉、页脚、页码、旁注，不含知识内容
+_CHROME_TYPES = {
+    "page_number", "header", "footer", "page_header", "page_footer",
+    "aside_text", "page_footnote",
+}
 
 
 class MinerUParser(Parser):
@@ -161,26 +168,44 @@ class MinerUParser(Parser):
                 headings = [(n, title) for n, title in headings if n < level]
                 headings.append((level, text.strip()))
                 continue
+            # 页眉页脚、页码等版面装饰不含知识内容，直接跳过
+            if kind in _CHROME_TYPES:
+                continue
+
             image_ref = item.get("img_path")
             image_ref = image_ref if isinstance(image_ref, str) else None
+            block_type = "text"
             if kind == "table":
                 fields = [item.get("table_caption"), item.get("table_body"), item.get("table_footnote")]
+                block_type = "table"
             elif kind == "image":
                 fields = [item.get("image_caption"), item.get("image_footnote")]
                 if image_ref:
                     fields.insert(0, "![图像](" + image_ref + ")")
-            elif kind in ("text", "equation", "code"):
+                block_type = "image"
+            elif kind in ("text", "equation", "code", "list"):
                 fields = [text]
             else:
-                # Unknown result schema: keep Markdown as the canonical fallback.
-                return []
+                # 未知类型不能整篇放弃：只要带得出文字就按文本块保留，否则跳过这一条
+                fields = [text] if isinstance(text, str) and text.strip() else []
+
             lines = [part for field in fields for part in (field if isinstance(field, list) else [field])
                      if isinstance(part, str) and part.strip()]
-            if lines:
-                page = item.get("page_idx")
-                blocks.append(ParsedBlock("\n\n".join(lines), page_no=page + 1 if type(page) is int and page >= 0 else None,
-                    section_path=" / ".join(title for _, title in headings) or None,
-                    block_type=kind if kind in ("table", "image") else "text", image_ref=image_ref))
+            if not lines:
+                continue
+            content = "\n\n".join(lines)
+            if block_type == "table":
+                # MinerU 的表格是 HTML；转成 Markdown 才能保住行列对应关系和表头
+                content, _ = normalize_table(content)
+            page = item.get("page_idx")
+            blocks.append(ParsedBlock(
+                content=content,
+                page_no=page + 1 if type(page) is int and page >= 0 else None,
+                section_path=" / ".join(title for _, title in headings) or None,
+                block_type=block_type,
+                image_ref=image_ref,
+                image_refs=extract_image_refs(content),
+            ))
         return blocks
 
     def _download_result(self, url: str, stem: str) -> ParsedDocument:
@@ -229,19 +254,23 @@ class MinerUParser(Parser):
                     blocks = self._structured_blocks(items)
             if not blocks and md is not None:
                 blocks = markdown_blocks(read(md, max_size).decode("utf-8-sig"))
+
+            # 图片入库与视觉增强是两件事：入库只搬运字节，增强才调用视觉模型
             images: dict[str, bytes] = {}
-            if blocks and settings.ingest_image_enrichment and source:
+            if blocks and source and (settings.ingest_image_store or settings.ingest_image_enrichment):
                 by_name = {item.filename: item for item in entries}
+                base = PurePosixPath(source.filename).parent
                 for block in blocks:
-                    ref = block.image_ref
-                    if not ref or ref in images or len(images) >= 12:
-                        continue
-                    path = PurePosixPath(ref)
-                    if path.is_absolute() or ".." in path.parts or "\\" in ref:
-                        continue
-                    item = by_name.get(str(PurePosixPath(source.filename).parent / path))
-                    if item and item.file_size <= 2 * 1024 * 1024 and path.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-                        images[ref] = read(item, 2 * 1024 * 1024)
+                    for ref in block.all_image_refs():
+                        if ref in images or len(images) >= settings.ingest_image_max_count:
+                            continue
+                        path = PurePosixPath(ref)
+                        if path.is_absolute() or ".." in path.parts or "\\" in ref:
+                            continue
+                        item = by_name.get(str(base / path))
+                        if (item and item.file_size <= settings.ingest_image_max_bytes
+                                and path.suffix.lower() in {".png", ".jpg", ".jpeg"}):
+                            images[ref] = read(item, settings.ingest_image_max_bytes)
         return ParsedDocument(blocks=blocks, images=images, parser_name="mineru", parser_version="4.x")
 
     def parse(

@@ -32,16 +32,29 @@ class VectorStore(ABC):
         top_k: int = 20,
         kb_ids: list[str] | None = None,
     ) -> list[ScoredChunk]:
-        """召回候选切片。"""
+        """召回候选切片（多路召回时由 search_routes 覆盖）。"""
         raise NotImplementedError
 
+    def search_routes(
+        self,
+        db: Session,
+        query: str,
+        top_k: int = 20,
+        kb_ids: list[str] | None = None,
+    ) -> dict[str, list[ScoredChunk]]:
+        """按召回通道分别返回候选，供上层做 RRF 融合。
+
+        默认只有一条通道；实现多路召回（稠密 / 稀疏 / 关键词）的向量库覆盖本方法。
+        """
+        return {"default": self.search(db=db, query=query, top_k=top_k, kb_ids=kb_ids)}
+
     def upsert(self, items: list[dict[str, Any]]) -> int:
-        """写入/更新向量（练手骨架，各实现按需覆盖）。"""
+        """写入/更新向量（各实现按需覆盖）。"""
         raise NotImplementedError("该向量库实现暂未支持写入")
 
     def delete_chunks(self, chunk_ids: list[str]) -> None:
         """Optional cleanup for superseded or incomplete index entries."""
 
     def rebuild_from_db(self, db: Session) -> int:
-        """从业务库全量重建索引（练手骨架）。"""
+        """从业务库全量重建索引。"""
         raise NotImplementedError("该向量库实现暂未支持重建")

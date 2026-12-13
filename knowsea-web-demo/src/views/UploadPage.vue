@@ -19,6 +19,13 @@ interface QueueItem {
 
 const kbOptions = ref<KnowledgeBase[]>([])
 const kb = ref('')
+
+/** <img> 无法带请求头，图片接口支持用查询参数传令牌 */
+function imgUrl(path: string) {
+  const token = localStorage.getItem('knowsea_token') || ''
+  if (!token || !path.startsWith('/')) return path
+  return `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+}
 const tags = ref<string[]>(['设备', '操作规范'])
 const scope = ref('生产部可见')
 const queue = ref<QueueItem[]>([])
@@ -125,23 +132,49 @@ async function loadKnowledgeBases() {
   }
 }
 
+function formatBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+}
+
+/** 以最新任务为准展示状态：文档状态只反映发布版本，任务状态才反映当前处理进度 */
+function recentStatus(row: {
+  status: string; job_status?: string | null; job_stage?: string | null;
+}): string {
+  if (row.job_status === 'success') return '已入库'
+  if (row.job_status === 'failed' || row.job_status === 'cancelled') return '失败'
+  if (row.job_status === 'running') return stageLabel(row.job_stage || '')
+  if (row.job_status === 'queued') return '排队中'
+  return docStatus(row.status)
+}
+
 async function loadRecent() {
   const target = kb.value
   if (!target) return
   try {
-    const res = await knowledgeApi.listDocuments(target)
+    const rows = await documentApi.recentUploads({ kb_id: target, limit: 10 })
     if (kb.value !== target || disposed) return
-    recentRows.value = res.items.slice(0, 10).map((d: DocumentItem) => ({
-      id: d.id,
-      name: d.title,
-      kb: kbName(d.kb_id),
-      size: '—',
-      hash: shortHash(d.content_hash),
-      status: docStatus(d.status),
-      time: formatTime(d.updated_at),
-    }))
+    recentRows.value = rows.map(row => {
+      const jobFailed = row.job_status === 'failed' || row.job_status === 'cancelled'
+      return {
+        id: row.id,
+        name: row.title,
+        kb: row.kb_name,
+        size: formatBytes(row.file_size),
+        hash: shortHash(row.content_hash),
+        status: recentStatus(row),
+        time: formatTime(row.created_at),
+        jobId: row.job_id || undefined,
+        jobStatus: row.job_status || undefined,
+        jobError: jobFailed ? (row.job_error_message || row.job_error_code || '任务未完成') : undefined,
+        chunks: row.chunk_count,
+        attempt: row.job_attempt,
+      }
+    })
   } catch (e: any) {
-    ElMessage.warning(`加载文档列表失败：${e?.message || '未知错误'}`)
+    ElMessage.warning(`加载最近上传记录失败：${e?.message || '未知错误'}`)
   }
 }
 
@@ -331,6 +364,18 @@ async function retryProcessing(item: QueueItem) {
   }
 }
 
+async function retryRecent(row: Record<string, any>) {
+  if (!row.jobId || row.status !== '失败') return
+  try {
+    await documentApi.retryJob(row.jobId)
+    ElMessage.success('已提交重试')
+    await loadRecent()
+    openTask(row.id, row.name, row.jobId)
+  } catch (e: any) {
+    ElMessage.error(`重试失败：${e?.message || '未知错误'}`)
+  }
+}
+
 function removeItem(id: number) {
   stopPolling(id)
   queue.value = queue.value.filter(q => q.id !== id)
@@ -441,8 +486,9 @@ onBeforeUnmount(() => {
         </el-table-column>
         <el-table-column label="操作" width="175" align="center" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openTask(row.id, row.name)">处理详情</el-button>
+            <el-button link type="primary" size="small" @click="openTask(row.id, row.name, row.jobId)">处理详情</el-button>
             <el-button v-if="row.status === '已入库'" link type="primary" size="small" @click="openResult(row.id, row.name)">查看切片</el-button>
+            <el-button v-if="row.status === '失败' && row.jobId" link type="warning" size="small" @click="retryRecent(row)">重试</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -518,6 +564,10 @@ onBeforeUnmount(() => {
           <el-table-column label="内容" min-width="420">
             <template #default="{ row }">
               <div class="chunk-content">{{ row.content }}</div>
+              <div v-if="row.retrieval_note" class="chunk-note">检索辅助说明（机器生成）：{{ row.retrieval_note }}</div>
+              <div v-if="row.images?.length" class="chunk-images">
+                <img v-for="src in row.images" :key="src" :src="imgUrl(src)" class="chunk-image" loading="lazy" />
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="质量分" width="90">

@@ -72,9 +72,32 @@ class DocumentOut(ORMModel, DocumentBase):
     kb_id: str
     status: str
     content_hash: Optional[str]
+    file_size: int = 0
     chunk_count: int
     created_at: datetime
     updated_at: datetime
+
+
+class RecentUploadOut(BaseModel):
+    """最近上传记录：文档 + 最新任务状态，按上传时间倒序。"""
+
+    id: str
+    kb_id: str
+    kb_name: str
+    title: str
+    file_size: int = 0
+    content_hash: Optional[str] = None
+    status: str
+    chunk_count: int = 0
+    uploader: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+    job_id: Optional[str] = None
+    job_status: Optional[str] = None
+    job_stage: Optional[str] = None
+    job_error_code: Optional[str] = None
+    job_error_message: Optional[str] = None
+    job_attempt: int = 0
 
 
 class ChunkOut(ORMModel):
@@ -91,6 +114,8 @@ class ChunkOut(ORMModel):
     hit_count: int
     vector_status: str
     embedding_model: Optional[str]
+    retrieval_note: Optional[str] = None
+    images: list[str] = Field(default_factory=list)
 
 
 class JobStageOut(BaseModel):

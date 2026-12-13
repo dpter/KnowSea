@@ -37,4 +37,11 @@ class EvaluationRunOut(ORMModel):
     recall_at_5: float
     mrr: float
     groundedness: float
+    hit_rate: float = 0.0
+    answer_relevancy: float = 0.0
+    context_precision: float = 0.0
+    context_recall: float = 0.0
+    refusal_accuracy: float = 0.0
+    case_count: int = 0
+    duration_ms: int = 0
     status: str

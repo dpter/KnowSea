@@ -7,6 +7,7 @@
 """
 
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -23,9 +24,10 @@ from app.core.errors import (
     APIError, api_error_handler, unhandled_error_handler, validation_error_handler,
 )
 from app.core.logging_utils import bind_log_context, configure_logging, reset_log_context
+from app.core.timeutils import UTCJSONResponse
 from app.core.utils import new_id
 from app.db.base import SessionLocal, init_db
-from app.db.seed import seed_all
+from app.db.seed import seed_all, seed_users
 
 
 configure_logging()
@@ -37,7 +39,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     init_db()
     with SessionLocal() as db:
         seed_all(db)
+        seed_users(db)
+    # 预热向量与重排模型：首问从 11s 降到 300ms 以内
+    threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
     yield
+
+
+def _warmup_models() -> None:
+    """后台预热模型，失败只记日志，不影响服务启动。"""
+    try:
+        from app.lm.embedding import generate_embeddings
+        from app.services.rerank import get_reranker_model
+
+        generate_embeddings(["预热"])
+        get_reranker_model()
+        logger.info("模型预热完成")
+    except Exception as exc:  # noqa: BLE001 - 预热失败不能拖垮启动
+        logger.warning("模型预热失败：%s", exc)
 
 
 app = FastAPI(
@@ -46,6 +64,8 @@ app = FastAPI(
     description="企业级 RAG 知识库平台 · 练手版 API 骨架",
     lifespan=lifespan,
     debug=settings.debug,
+    # 统一给响应中的 UTC 时间加时区标记，避免前端按本地时间误读
+    default_response_class=UTCJSONResponse,
 )
 
 # 跨域：让前端 5173 端口能直接调用

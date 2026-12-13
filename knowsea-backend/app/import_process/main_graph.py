@@ -1,20 +1,22 @@
 """阶段图：格式分流 → 解析 → 可选图片理解 → 切片 → 向量化 → 索引 → 发布。"""
 from __future__ import annotations
 
+import hashlib
 import math
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.clients.minio_client import upload_file_to_minio
+from app.clients.minio_client import upload_bytes_to_minio, upload_file_to_minio
 from app.core.config import settings
 from app.core.errors import ConflictError
 from app.core.utils import new_id
 from app.db.models import Chunk, Document, IngestJob
+from app.import_process.context import build_context_notes
 from app.import_process.run_log import LogLevel, append_run_log, emit_run_log
 from app.import_process.source import restore_source, supported_suffixes
 from app.integrations.parsers import get_parser
@@ -24,6 +26,7 @@ from app.integrations.parsers.stub import StubParser
 from app.integrations.vectorstores import get_vector_store
 from app.lm.embedding import generate_embeddings
 from app.services.chunking import chunk_blocks
+from app.services.tables import strip_image_refs
 
 
 class ImportState(TypedDict, total=False):
@@ -124,19 +127,96 @@ class ImportRun:
         blocks = chunk_blocks(state["parsed"].blocks)
         if not blocks:
             raise WorkflowError("EMPTY_PARSE_RESULT", "未解析到可入库的内容")
+        # Contextual Retrieval：可选地为每个切片生成情境说明，拼进检索文本
+        notes = build_context_notes(self.document.title, blocks)
+        enriched = sum(1 for note in notes if note)
+        stored_images = self._store_images(state["parsed"].images)
+
+        records: list[dict] = []
+        carried: list[str] = []
         for order, block in enumerate(blocks):
-            ident = new_id("ck", 32)
+            refs = block.all_image_refs()
+            body = strip_image_refs(block.content).strip()
+            if not body:
+                # 纯图片块没有可检索文字：挂到前一个切片（没有就挂到下一个），
+                # 这样引用正文时图片能一起带出来，而不是变成一条只有哈希路径的废切片
+                if records:
+                    records[-1]["refs"].extend(refs)
+                else:
+                    carried.extend(refs)
+                continue
+            records.append({
+                "block": block,
+                "body": body,
+                "refs": refs + carried,
+                "note": block.retrieval_note or (notes[order] if order < len(notes) else None),
+            })
+            carried = []
+
+        if not records:
+            raise WorkflowError("EMPTY_PARSE_RESULT", "未解析到可入库的内容")
+
+        image_count = 0
+        for order, record in enumerate(records):
+            block = record["block"]
+            images = [
+                {"ref": ref, "name": stored_images[ref]["name"],
+                 "object_uri": stored_images[ref]["object_uri"]}
+                for ref in dict.fromkeys(record["refs"]) if ref in stored_images
+            ]
+            image_count += len(images)
             self.db.add(Chunk(
-                id=ident, document_id=self.document.id, kb_id=self.document.kb_id,
-                content=block.content, search_text="\n".join(filter(None, (
-                    self.document.title, block.section_path, block.retrieval_note, block.content))),
+                id=new_id("ck", 32), document_id=self.document.id, kb_id=self.document.kb_id,
+                content=record["body"],
+                search_text="\n".join(filter(None, (
+                    self.document.title, block.section_path, record["note"], record["body"]))),
+                retrieval_note=record["note"],
+                image_refs=images,
                 page_no=block.page_no, section_path=(block.section_path or "")[:255] or None,
                 block_order=order, block_type=block.block_type,
                 tags=list(self.document.tags or []), vector_status="pending",
                 ingest_revision=self.revision,
             ))
-        self.log(f"切分完成：暂存 {len(blocks)} 个切片，发布前不可检索")
-        return {"chunk_count": len(blocks)}
+        detail = f"切分完成：暂存 {len(records)} 个切片，发布前不可检索"
+        if settings.context_enrichment_enabled:
+            detail += f"，其中 {enriched} 个已补情境说明"
+        if image_count:
+            detail += f"，关联图片 {image_count} 张"
+        self.log(detail)
+        return {"chunk_count": len(records)}
+
+    def _store_images(self, images: dict[str, bytes]) -> dict[str, dict[str, str]]:
+        """把解析出的图片写入对象存储，返回 {原始引用: {name, object_uri}}。
+
+        图片入库与视觉增强互不影响：这里只搬运字节，不调用任何模型。
+        未配置对象存储或上传失败时跳过，图片不影响正文入库。
+        """
+        if not images or not settings.ingest_image_store or not settings.minio_endpoint:
+            return {}
+        prefix = (settings.minio_img_dir or "images").strip("/")
+        stored: dict[str, dict[str, str]] = {}
+        failed = 0
+        for ref, payload in images.items():
+            name = PurePosixPath(ref).name
+            if not name or len(payload) > settings.ingest_image_max_bytes:
+                continue
+            suffix = PurePosixPath(name).suffix.lower()
+            content_type = "image/png" if suffix == ".png" else "image/jpeg"
+            # 用引用哈希做前缀，避免不同目录下同名图片互相覆盖
+            key = f"{prefix}/{self.document.id}/{hashlib.sha1(ref.encode('utf-8')).hexdigest()[:10]}-{name}"
+            try:
+                object_uri = upload_bytes_to_minio(payload, key, content_type=content_type)
+            except Exception as exc:
+                failed += 1
+                logger.warning("图片写入对象存储失败：%s", type(exc).__name__)
+                continue
+            stored[ref] = {"name": f"{hashlib.sha1(ref.encode('utf-8')).hexdigest()[:10]}-{name}",
+                           "object_uri": object_uri}
+        if stored:
+            self.log(f"图片已入库 {len(stored)} 张" + (f"，{failed} 张失败" if failed else ""))
+        elif failed:
+            self.log(f"图片入库失败 {failed} 张，正文不受影响", "WARNING")
+        return stored
 
     def embed(self, _: ImportState) -> ImportState:
         self.stage("embedding", "为切片生成检索向量")
@@ -146,6 +226,8 @@ class ImportRun:
             Chunk.document_id == self.document.id, Chunk.ingest_revision == self.revision,
         ).order_by(Chunk.block_order)).all()
         self.db.commit()  # 不在调用外部模型时持有读事务
+        want_sparse = settings.milvus_hybrid
+        sparse_count = 0
         for start in range(0, len(chunks), 5):
             batch = chunks[start:start + 5]
             result = generate_embeddings([c.search_text or c.content for c in batch])
@@ -155,11 +237,23 @@ class ImportRun:
                 or not any(vector) for vector in dense
             ):
                 raise WorkflowError("EMBEDDING_INCOMPLETE", "向量模型没有返回完整的有效向量")
-            self.vector_batches.append([
-                {"chunk_id": chunk.id, "kb_id": chunk.kb_id, "dense_vector": vector}
-                for chunk, vector in zip(batch, dense, strict=True)
-            ])
-        self.log(f"向量化完成：{len(chunks)} 个切片，向量维度 {settings.embedding_dim}")
+            sparse = (result.get("sparse") or []) if result else []
+            if want_sparse and len(sparse) != len(batch):
+                # 稀疏向量缺失时不能静默降级：混合检索依赖它，否则精确术语召不回来
+                raise WorkflowError("EMBEDDING_INCOMPLETE", "向量模型没有返回完整的稀疏向量")
+            items = []
+            for index, (chunk, vector) in enumerate(zip(batch, dense, strict=True)):
+                item = {"chunk_id": chunk.id, "kb_id": chunk.kb_id, "dense_vector": vector}
+                sparse_vector = sparse[index] if index < len(sparse) else None
+                if sparse_vector:
+                    item["sparse_vector"] = sparse_vector
+                    sparse_count += 1
+                items.append(item)
+            self.vector_batches.append(items)
+        self.log(
+            f"向量化完成：{len(chunks)} 个切片，向量维度 {settings.embedding_dim}"
+            + (f"，稀疏向量 {sparse_count} 条" if want_sparse else "，未启用稀疏向量")
+        )
         return {}
 
     def index(self, state: ImportState) -> ImportState:
