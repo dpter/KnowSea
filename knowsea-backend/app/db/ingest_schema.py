@@ -17,6 +17,7 @@ _ADDITIONS = {
     "chat_messages": {
         "trace": "JSON", "refuse_reason": "VARCHAR(64)",
     },
+    "model_instances": {"extra_params": "JSON"},
     "evaluation_runs": {
         "hit_rate": "FLOAT", "answer_relevancy": "FLOAT", "context_precision": "FLOAT",
         "context_recall": "FLOAT", "refusal_accuracy": "FLOAT",

@@ -1,9 +1,10 @@
 /** 按业务模块分组的 API 调用，页面只依赖这里，不直接写 fetch。 */
 
-import { get, post, postForm } from './client'
+import { del, get, patch, post, postForm, put } from './client'
 import type {
   ChatResult, DocumentItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
-  IngestJob, KnowledgeBase, Page, RecentUpload, SearchResult, UploadCapabilities,
+  IngestJob, InstanceTestResult, KnowledgeBase, ModelChange, ModelInstance, ModelProvider, ModelRoute,
+  Page, RecentUpload, SearchResult, UploadCapabilities,
 } from './types'
 
 export const knowledgeApi = {
@@ -28,6 +29,27 @@ export const documentApi = {
   getJob: (jobId: string) => get<IngestJob>(`/jobs/${jobId}`),
   recentUploads: (params?: { kb_id?: string; limit?: number }) =>
     get<RecentUpload[]>('/documents/recent', params),
+}
+
+export const modelsApi = {
+  providers: () => get<ModelProvider[]>('/models/providers'),
+  createProvider: (body: Partial<ModelProvider> & { api_key?: string }) =>
+    post<ModelProvider>('/models/providers', body),
+  updateProvider: (id: string, body: Partial<ModelProvider> & { api_key?: string; clear_api_key?: boolean }) =>
+    patch<ModelProvider>(`/models/providers/${id}`, body),
+  deleteProvider: (id: string) => del<{ deleted: string }>(`/models/providers/${id}`),
+
+  instances: (capability?: string) =>
+    get<ModelInstance[]>('/models/instances', capability ? { capability } : undefined),
+  createInstance: (body: Partial<ModelInstance>) => post<ModelInstance>('/models/instances', body),
+  updateInstance: (id: string, body: Partial<ModelInstance>) => patch<ModelInstance>(`/models/instances/${id}`, body),
+  deleteInstance: (id: string) => del<{ deleted: string }>(`/models/instances/${id}`),
+  testInstance: (id: string) => post<InstanceTestResult>(`/models/instances/${id}/test`, {}),
+
+  routes: () => get<ModelRoute[]>('/models/routes'),
+  setRoute: (body: { scene: string; instance_id?: string | null; fallback_instance_id?: string | null }) =>
+    put<ModelRoute>('/models/routes', body),
+  changes: (limit = 20) => get<ModelChange[]>('/models/changes', { limit }),
 }
 
 export const retrievalApi = {

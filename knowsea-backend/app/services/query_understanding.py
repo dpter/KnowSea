@@ -84,7 +84,7 @@ def _history_text(history: list[dict[str, str]], limit: int = 6) -> str:
 
 
 def needs_model(question: str, history: list[dict[str, str]]) -> bool:
-    if not settings.query_understanding_enabled or not llm_available():
+    if not settings.query_understanding_enabled or not llm_available("query_understanding"):
         return False
     if history:
         return True
@@ -137,7 +137,7 @@ def understand(
     try:
         result = complete_json(
             messages,
-            model=settings.query_understanding_model or settings.llm_default_model,
+            scene="query_understanding",
             temperature=0.0,
             max_tokens=settings.query_understanding_max_tokens,
         )

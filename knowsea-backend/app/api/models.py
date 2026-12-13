@@ -1,0 +1,368 @@
+"""模型管理接口：提供方、模型实例、场景路由与连通性测试。
+
+所有写操作限管理员；密钥只回 `has_key`，永不返回明文。
+每次变更写入 model_change_logs，并让解析缓存立即失效，切换无需重启。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.deps import current_scope, require_admin
+from app.core.auth import AccessScope
+from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.secrets import encrypt
+from app.core.utils import new_id
+from app.db.base import get_db
+from app.db.models import ModelChangeLog, ModelInstance, ModelProvider, ModelRoute
+from app.lm import registry
+
+router = APIRouter(prefix="/models", tags=["models"])
+
+TEST_TIMEOUT = 10  # 连通性测试用短超时，避免拖慢管理页
+
+
+class ProviderPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    kind: str = Field(default="remote", pattern="^(remote|local)$")
+    base_url: str = Field(min_length=1, max_length=255)
+    api_key_env: Optional[str] = Field(default=None, max_length=64)
+    api_key: Optional[str] = Field(default=None, max_length=512, description="页面填写时加密入库")
+    timeout: int = Field(default=60, ge=1, le=600)
+    status: str = Field(default="active", pattern="^(active|disabled)$")
+    remark: Optional[str] = Field(default=None, max_length=255)
+
+
+class ProviderPatch(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=64)
+    kind: Optional[str] = Field(default=None, pattern="^(remote|local)$")
+    base_url: Optional[str] = Field(default=None, max_length=255)
+    api_key_env: Optional[str] = Field(default=None, max_length=64)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    clear_api_key: bool = False
+    timeout: Optional[int] = Field(default=None, ge=1, le=600)
+    status: Optional[str] = Field(default=None, pattern="^(active|disabled)$")
+    remark: Optional[str] = Field(default=None, max_length=255)
+
+
+class InstancePayload(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=64)
+    # 前端把部署方式作为必选项；与服务端校验提供方类型一致，防止选错侧
+    kind: Optional[str] = Field(default=None, pattern="^(remote|local)$")
+    name: str = Field(min_length=1, max_length=64)
+    model_id: str = Field(min_length=1, max_length=128)
+    capability: str = Field(default="llm", pattern="^(llm|embedding|rerank)$")
+    max_tokens: int = Field(default=1200, ge=1, le=32000)
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    extra_params: dict = Field(default_factory=dict, description="附加请求参数，如 chat_template_kwargs")
+    status: str = Field(default="active", pattern="^(active|disabled)$")
+    remark: Optional[str] = Field(default=None, max_length=255)
+
+
+class InstancePatch(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=64)
+    model_id: Optional[str] = Field(default=None, max_length=128)
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=32000)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    extra_params: Optional[dict] = None
+    status: Optional[str] = Field(default=None, pattern="^(active|disabled)$")
+    remark: Optional[str] = Field(default=None, max_length=255)
+
+
+class RoutePayload(BaseModel):
+    scene: str = Field(min_length=1, max_length=32)
+    instance_id: Optional[str] = None
+    fallback_instance_id: Optional[str] = None
+
+
+def _log(db: Session, scope: AccessScope, action: str, target: str,
+         scene: str | None = None, detail: dict | None = None) -> None:
+    db.add(ModelChangeLog(id=new_id("mlog"), scene=scene, action=action, target=target,
+                          detail=detail or {}, operator=scope.username))
+
+
+def _provider_out(provider: ModelProvider) -> dict:
+    return {
+        "id": provider.id, "name": provider.name, "kind": provider.kind,
+        "base_url": provider.base_url, "api_key_env": provider.api_key_env,
+        "has_key": bool(provider.api_key_env or provider.api_key_cipher),
+        "timeout": provider.timeout, "status": provider.status, "remark": provider.remark,
+        "created_at": provider.created_at, "updated_at": provider.updated_at,
+    }
+
+
+def _instance_out(instance: ModelInstance, provider_name: str = "", provider_kind: str = "remote") -> dict:
+    return {
+        "id": instance.id, "provider_id": instance.provider_id, "provider_name": provider_name,
+        "provider_kind": provider_kind,
+        "name": instance.name, "model_id": instance.model_id, "capability": instance.capability,
+        "max_tokens": instance.max_tokens, "temperature": instance.temperature,
+        "extra_params": instance.extra_params or {},
+        "status": instance.status, "remark": instance.remark,
+        "created_at": instance.created_at, "updated_at": instance.updated_at,
+    }
+
+
+def _route_out(route: ModelRoute, names: dict[str, str]) -> dict:
+    resolved = registry.resolve(route.scene, use_cache=False)
+    return {
+        "scene": route.scene,
+        "scene_label": registry.SCENES.get(route.scene, route.scene),
+        "instance_id": route.instance_id,
+        "instance_name": names.get(route.instance_id or "", ""),
+        "fallback_instance_id": route.fallback_instance_id,
+        "fallback_name": names.get(route.fallback_instance_id or "", ""),
+        "updated_by": route.updated_by, "updated_at": route.updated_at,
+        # 页面要显示"当前实际生效的模型"，主用不可用时与配置的主用可能不同
+        "effective_model": resolved.model,
+        "effective_source": resolved.source,
+    }
+
+
+# ---------- 提供方 ----------
+
+@router.get("/providers", summary="提供方列表")
+def list_providers(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+    rows = db.scalars(select(ModelProvider).order_by(ModelProvider.created_at)).all()
+    return [_provider_out(p) for p in rows]
+
+
+@router.post("/providers", status_code=201, summary="新增提供方")
+def create_provider(payload: ProviderPayload, db: Session = Depends(get_db),
+                    scope: AccessScope = Depends(require_admin)):
+    provider = ModelProvider(
+        id=new_id("mp"), name=payload.name, kind=payload.kind, base_url=payload.base_url.rstrip("/"),
+        api_key_env=payload.api_key_env or None,
+        api_key_cipher=encrypt(payload.api_key) if payload.api_key else None,
+        timeout=payload.timeout, status=payload.status, remark=payload.remark,
+    )
+    db.add(provider)
+    _log(db, scope, "create", "provider", detail={"name": provider.name, "kind": provider.kind})
+    db.commit()
+    registry.invalidate()
+    return _provider_out(provider)
+
+
+@router.patch("/providers/{provider_id}", summary="修改提供方")
+def update_provider(provider_id: str, payload: ProviderPatch, db: Session = Depends(get_db),
+                    scope: AccessScope = Depends(require_admin)):
+    provider = db.get(ModelProvider, provider_id)
+    if not provider:
+        raise NotFoundError("model_provider", provider_id)
+    for key, value in payload.model_dump(exclude_unset=True, exclude={"api_key", "clear_api_key"}).items():
+        setattr(provider, key, value)
+    if payload.clear_api_key:
+        provider.api_key_cipher = None
+    elif payload.api_key:
+        provider.api_key_cipher = encrypt(payload.api_key)
+    _log(db, scope, "update", "provider", detail={"id": provider_id})
+    db.commit()
+    registry.invalidate()
+    return _provider_out(provider)
+
+
+@router.delete("/providers/{provider_id}", summary="删除提供方")
+def delete_provider(provider_id: str, db: Session = Depends(get_db),
+                    scope: AccessScope = Depends(require_admin)):
+    provider = db.get(ModelProvider, provider_id)
+    if not provider:
+        raise NotFoundError("model_provider", provider_id)
+    if db.scalar(select(ModelInstance).where(ModelInstance.provider_id == provider_id)):
+        raise ConflictError("该提供方下仍有模型实例，请先删除实例", code="PROVIDER_IN_USE")
+    db.delete(provider)
+    _log(db, scope, "delete", "provider", detail={"id": provider_id, "name": provider.name})
+    db.commit()
+    registry.invalidate()
+    return {"deleted": provider_id}
+
+
+# ---------- 实例 ----------
+
+@router.get("/instances", summary="模型实例列表")
+def list_instances(capability: str | None = Query(None), db: Session = Depends(get_db),
+                   scope: AccessScope = Depends(current_scope)):
+    stmt = select(ModelInstance).order_by(ModelInstance.created_at)
+    if capability:
+        stmt = stmt.where(ModelInstance.capability == capability)
+    rows = db.scalars(stmt).all()
+    providers = {p.id: p for p in db.scalars(select(ModelProvider)).all()}
+    return [_instance_out(i, providers[i.provider_id].name, providers[i.provider_id].kind)
+            if i.provider_id in providers else _instance_out(i) for i in rows]
+
+
+@router.post("/instances", status_code=201, summary="新增模型实例")
+def create_instance(payload: InstancePayload, db: Session = Depends(get_db),
+                    scope: AccessScope = Depends(require_admin)):
+    provider = db.get(ModelProvider, payload.provider_id)
+    if not provider:
+        raise NotFoundError("model_provider", payload.provider_id)
+    if payload.kind and provider.kind != payload.kind:
+        raise BadRequestError(
+            f"部署方式不匹配：该提供方是{('本地推理' if provider.kind == 'local' else '远程 API')}，"
+            f"请选择对应类型的提供方", code="PROVIDER_KIND_MISMATCH")
+    instance = ModelInstance(id=new_id("mi"),
+                             **payload.model_dump(exclude={"kind"}))
+    db.add(instance)
+    _log(db, scope, "create", "instance",
+         detail={"name": instance.name, "model_id": instance.model_id})
+    db.commit()
+    registry.invalidate()
+    return _instance_out(instance, provider.name, provider.kind)
+
+
+@router.patch("/instances/{instance_id}", summary="修改模型实例")
+def update_instance(instance_id: str, payload: InstancePatch, db: Session = Depends(get_db),
+                    scope: AccessScope = Depends(require_admin)):
+    instance = db.get(ModelInstance, instance_id)
+    if not instance:
+        raise NotFoundError("model_instance", instance_id)
+    for key, value in payload.model_dump(exclude_unset=True).items():
+        setattr(instance, key, value)
+    _log(db, scope, "update", "instance", detail={"id": instance_id})
+    db.commit()
+    registry.invalidate()
+    return _instance_out(instance)
+
+
+@router.delete("/instances/{instance_id}", summary="删除模型实例")
+def delete_instance(instance_id: str, db: Session = Depends(get_db),
+                    scope: AccessScope = Depends(require_admin)):
+    instance = db.get(ModelInstance, instance_id)
+    if not instance:
+        raise NotFoundError("model_instance", instance_id)
+    used = db.scalar(select(ModelRoute).where(
+        (ModelRoute.instance_id == instance_id) | (ModelRoute.fallback_instance_id == instance_id)))
+    if used:
+        raise ConflictError(f"场景 {used.scene} 正在使用该实例，请先调整路由", code="INSTANCE_IN_USE")
+    db.delete(instance)
+    _log(db, scope, "delete", "instance", detail={"id": instance_id, "name": instance.name})
+    db.commit()
+    registry.invalidate()
+    return {"deleted": instance_id}
+
+
+@router.post("/instances/{instance_id}/test", summary="连通性测试")
+def test_instance(instance_id: str, db: Session = Depends(get_db),
+                  scope: AccessScope = Depends(require_admin)):
+    """发一句最短的提示验证端点可用；失败时给出原因，不抛异常。"""
+    instance = db.get(ModelInstance, instance_id)
+    if not instance:
+        raise NotFoundError("model_instance", instance_id)
+    if instance.capability != "llm":
+        raise BadRequestError("目前只支持对大模型实例做连通性测试", code="UNSUPPORTED_CAPABILITY")
+
+    provider = db.get(ModelProvider, instance.provider_id)
+    if not provider:
+        raise NotFoundError("model_provider", instance.provider_id)
+
+    candidate = registry.ResolvedModel(
+        base_url=provider.base_url.rstrip("/"),
+        api_key=registry.api_key_for(provider),
+        model=instance.model_id,
+        timeout=TEST_TIMEOUT,
+        temperature=0.0,
+        max_tokens=16,
+        source="registry",
+        instance_id=instance.id,
+        instance_name=instance.name,
+        provider_name=provider.name,
+        # 带上实例的附加参数，否则带思考模式的模型会把 16 个 token 全花在思考上
+        extra_params=instance.extra_params or {},
+    )
+    started = time.perf_counter()
+    payload = {"model": candidate.model, "messages": [{"role": "user", "content": "ping"}],
+               "max_tokens": 16, "temperature": 0.0,
+               **(candidate.extra_params or {})}
+    headers = {"Content-Type": "application/json"}
+    if candidate.api_key:
+        headers["Authorization"] = f"Bearer {candidate.api_key}"
+    try:
+        # 直接按该实例发请求，绕开场景路由：测的就是实例本身
+        with httpx.Client(timeout=TEST_TIMEOUT, trust_env=False) as client:
+            response = client.post(candidate.base_url + "/chat/completions",
+                                   headers=headers, json=payload)
+        elapsed = int((time.perf_counter() - started) * 1000)
+        if not response.is_success:
+            return {"ok": False, "latency_ms": elapsed,
+                    "message": f"HTTP {response.status_code}：{response.text[:120]}"}
+        body = response.json()
+        content = body["choices"][0]["message"]["content"]
+        _log(db, scope, "test", "instance", detail={"id": instance_id, "ok": True})
+        db.commit()
+        return {"ok": True, "latency_ms": elapsed, "model": candidate.model,
+                "message": str(content)[:80]}
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        _log(db, scope, "test", "instance", detail={"id": instance_id, "ok": False})
+        db.commit()
+        return {"ok": False, "latency_ms": elapsed, "message": f"{type(exc).__name__}：{exc}"[:160]}
+
+
+# ---------- 场景路由 ----------
+
+@router.get("/routes", summary="场景路由")
+def list_routes(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+    routes = {r.scene: r for r in db.scalars(select(ModelRoute)).all()}
+    names = {i.id: i.name for i in db.scalars(select(ModelInstance)).all()}
+    result = []
+    for scene, label in registry.SCENES.items():
+        route = routes.get(scene)
+        if route:
+            result.append(_route_out(route, names))
+        else:
+            resolved = registry.resolve(scene, use_cache=False)
+            result.append({
+                "scene": scene, "scene_label": label,
+                "instance_id": None, "instance_name": "",
+                "fallback_instance_id": None, "fallback_name": "",
+                "updated_by": None, "updated_at": None,
+                "effective_model": resolved.model, "effective_source": resolved.source,
+            })
+    return result
+
+
+@router.put("/routes", summary="设置场景路由")
+def set_route(payload: RoutePayload, db: Session = Depends(get_db),
+              scope: AccessScope = Depends(require_admin)):
+    if payload.scene not in registry.SCENES:
+        raise BadRequestError(f"未知场景：{payload.scene}", code="UNKNOWN_SCENE")
+    for instance_id in (payload.instance_id, payload.fallback_instance_id):
+        if instance_id and not db.get(ModelInstance, instance_id):
+            raise NotFoundError("model_instance", instance_id)
+    if payload.instance_id and payload.instance_id == payload.fallback_instance_id:
+        raise BadRequestError("主用与降级不能是同一个实例", code="INVALID_ROUTE")
+
+    route = db.scalar(select(ModelRoute).where(ModelRoute.scene == payload.scene))
+    before = {"instance_id": route.instance_id if route else None,
+              "fallback_instance_id": route.fallback_instance_id if route else None}
+    if route is None:
+        route = ModelRoute(id=new_id("mroute"), scene=payload.scene)
+        db.add(route)
+    route.instance_id = payload.instance_id or None
+    route.fallback_instance_id = payload.fallback_instance_id or None
+    route.updated_by = scope.username
+    _log(db, scope, "route", "route", scene=payload.scene,
+         detail={"before": before, "after": {"instance_id": route.instance_id,
+                                             "fallback_instance_id": route.fallback_instance_id}})
+    db.commit()
+    registry.invalidate()
+    names = {i.id: i.name for i in db.scalars(select(ModelInstance)).all()}
+    return _route_out(route, names)
+
+
+@router.get("/changes", summary="模型变更记录")
+def list_changes(limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db),
+                 scope: AccessScope = Depends(current_scope)):
+    rows = db.scalars(select(ModelChangeLog).order_by(ModelChangeLog.created_at.desc()).limit(limit)).all()
+    return [{
+        "id": r.id, "scene": r.scene, "scene_label": registry.SCENES.get(r.scene or "", ""),
+        "action": r.action, "target": r.target, "detail": r.detail,
+        "operator": r.operator, "created_at": r.created_at,
+    } for r in rows]

@@ -77,7 +77,7 @@ export const menuGroups: MenuGroup[] = [
     id: 'model', letter: 'C', title: '模型与安全',
     children: [
       { id: 'models', title: '模型管理', icon: 'Cpu', pages: [
-        { id: 'llm', title: '大模型接入', icon: 'Cpu' },
+        { id: 'llm', title: '大模型接入', icon: 'Cpu', view: 'modelLlm' },
         { id: 'embedding', title: 'Embedding', icon: 'Aim' },
         { id: 'rerank', title: '重排模型', icon: 'Sort' },
         { id: 'vectorstore', title: '向量库配置', icon: 'Server' },

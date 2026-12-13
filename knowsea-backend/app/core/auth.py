@@ -79,6 +79,11 @@ def _secret() -> bytes:
 _ephemeral_secret = b""
 
 
+def token_secret() -> bytes:
+    """对外暴露令牌密钥，供密钥加解密等模块派生用途，避免各处重复实现。"""
+    return _secret()
+
+
 def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 

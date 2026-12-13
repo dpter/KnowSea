@@ -49,7 +49,7 @@ def build_context_notes(
     excerpt: str | None = None,
 ) -> list[str | None]:
     """为每个切片生成情境说明；不可用或失败时对应位置为 None。"""
-    if not settings.context_enrichment_enabled or not llm_available():
+    if not settings.context_enrichment_enabled or not llm_available("context_enrichment"):
         return [None] * len(blocks)
 
     document_excerpt = excerpt if excerpt is not None else _excerpt(blocks)
@@ -63,7 +63,7 @@ def build_context_notes(
             note = complete(
                 [{"role": "system", "content": SYSTEM_PROMPT},
                  {"role": "user", "content": user}],
-                model=settings.context_enrichment_model or settings.llm_default_model,
+                scene="context_enrichment",
                 temperature=0.0,
                 max_tokens=settings.context_enrichment_max_tokens,
             )

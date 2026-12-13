@@ -6,12 +6,14 @@ import DemoPage from '@/views/DemoPage.vue'
 import ChatPage from '@/views/ChatPage.vue'
 import UploadPage from '@/views/UploadPage.vue'
 import RetrievalConfigPage from '@/views/RetrievalConfigPage.vue'
+import ModelManagePage from '@/views/ModelManagePage.vue'
 import Login from '@/views/Login.vue'
 
 const viewComponents: Record<string, any> = {
   chat: ChatPage,
   upload: UploadPage,
   retrieval: RetrievalConfigPage,
+  modelLlm: ModelManagePage,
 }
 
 const children: RouteRecordRaw[] = flatRoutes.map(r => ({

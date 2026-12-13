@@ -1,5 +1,6 @@
 """检索质量与安全行为测试：注入拦截、RRF 多路融合、情境增强、模式裁剪。"""
 import os
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -75,7 +76,7 @@ class FusionTests(TestCase):
 
 class GenerationTests(TestCase):
     def test_no_chunks_refuses_without_calling_model(self):
-        with patch("app.services.chat.complete") as complete:
+        with patch("app.services.chat.complete_with_info") as complete:
             result = answer_from_chunks("问题", [])
         self.assertTrue(result.refused)
         self.assertEqual(result.refuse_reason, "未检索到资料")
@@ -83,7 +84,7 @@ class GenerationTests(TestCase):
 
     def test_low_confidence_refuses(self):
         with patch.object(settings, "min_confidence", 0.5), \
-             patch("app.services.chat.complete") as complete:
+             patch("app.services.chat.complete_with_info") as complete:
             result = answer_from_chunks("问题", [chunk("c1", "内容", score=0.2, rerank=0.2)])
         self.assertTrue(result.refused)
         complete.assert_not_called()
@@ -91,7 +92,9 @@ class GenerationTests(TestCase):
     def test_answer_citations_follow_model_markers(self):
         chunks = [chunk("c1", "工单 30 分钟升级"), chunk("c2", "住宿标准 500 元")]
         with patch("app.services.chat.llm_available", return_value=True), \
-             patch("app.services.chat.complete", return_value="工单 30 分钟升级 [1]；住宿标准 500 元 [2]。"):
+             patch("app.services.chat.complete_with_info",
+                   return_value=("工单 30 分钟升级 [1]；住宿标准 500 元 [2]。",
+                                 SimpleNamespace(model="qwen-plus"))):
             result = answer_from_chunks("问题", chunks)
         self.assertFalse(result.refused)
         self.assertEqual(len(result.used), 2)

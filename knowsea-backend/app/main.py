@@ -27,7 +27,7 @@ from app.core.logging_utils import bind_log_context, configure_logging, reset_lo
 from app.core.timeutils import UTCJSONResponse
 from app.core.utils import new_id
 from app.db.base import SessionLocal, init_db
-from app.db.seed import seed_all, seed_users
+from app.db.seed import seed_all, seed_models, seed_users
 
 
 configure_logging()
@@ -40,6 +40,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     with SessionLocal() as db:
         seed_all(db)
         seed_users(db)
+        seed_models(db)
     # 预热向量与重排模型：首问从 11s 降到 300ms 以内
     threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
     yield

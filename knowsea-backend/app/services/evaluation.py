@@ -54,7 +54,7 @@ JUDGE_PROMPT = """你是 RAG 系统评测裁判。根据给定信息打分，严
 
 def _judge(question: str, answer: str, context: str, expected: str) -> dict[str, Any] | None:
     """调用裁判模型；不可用或失败时返回 None。"""
-    if not llm_available():
+    if not llm_available("judge"):
         return None
     payload = (
         f"【问题】\n{question}\n\n【参考资料】\n{context or '（无）'}\n\n"
@@ -64,7 +64,7 @@ def _judge(question: str, answer: str, context: str, expected: str) -> dict[str,
         result = complete_json(
             [{"role": "system", "content": JUDGE_PROMPT},
              {"role": "user", "content": payload}],
-            model=settings.query_understanding_model or settings.llm_default_model,
+            scene="judge",
             temperature=0.0,
             max_tokens=400,
         )

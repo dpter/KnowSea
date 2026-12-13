@@ -59,6 +59,67 @@ export interface RecentUpload {
   job_attempt: number
 }
 
+export interface ModelProvider {
+  id: string
+  name: string
+  kind: 'remote' | 'local'
+  base_url: string
+  api_key_env?: string | null
+  has_key: boolean
+  timeout: number
+  status: 'active' | 'disabled'
+  remark?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelInstance {
+  id: string
+  provider_id: string
+  provider_name: string
+  provider_kind?: 'remote' | 'local'
+  name: string
+  model_id: string
+  capability: 'llm' | 'embedding' | 'rerank'
+  max_tokens: number
+  temperature: number
+  status: 'active' | 'disabled'
+  remark?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelRoute {
+  scene: string
+  scene_label: string
+  instance_id?: string | null
+  instance_name: string
+  fallback_instance_id?: string | null
+  fallback_name: string
+  updated_by?: string | null
+  updated_at?: string | null
+  effective_model?: string
+  effective_source?: string
+}
+
+export interface ModelChange {
+  id: string
+  scene?: string | null
+  scene_label: string
+  action: string
+  target: string
+  detail: Record<string, any>
+  operator?: string | null
+  created_at: string
+}
+
+export interface InstanceTestResult {
+  ok: boolean
+  latency_ms: number
+  model?: string
+  message: string
+}
+
 export interface Chunk {
   id: string
   document_id: string

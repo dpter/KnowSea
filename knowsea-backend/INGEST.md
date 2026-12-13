@@ -129,3 +129,42 @@ python -m unittest discover -s tests -v
 
 每次问答的真实执行轨迹（含拒答原因）会存入消息表，
 历史会话加载时原样返回，前端不再用写死的演示轨迹冒充真实轨迹。
+
+## 模型管理（LLM 可切换）
+
+模型由注册表按**场景**解析，场景有四个：问答生成、查询理解、情境增强、评测裁判。
+
+- `model_providers`：端点（远程 API 或本地推理），`kind` 区分；密钥支持环境变量引用（`api_key_env`）
+  或加密入库（`api_key_cipher`，AES-GCM，密钥由 `AUTH_TOKEN_SECRET` 派生）。接口只回 `has_key`。
+- `model_instances`：某端点下的具体模型，含 `model_id`、生成上限、温度。
+- `model_routes`：场景 → 主用实例 + 降级实例。
+- `model_change_logs`：变更审计。
+
+运行时解析在 `app/lm/registry.py`：先查注册表，主用不可用自动走降级，注册表查不到回落 `.env`；
+环境变量配置永远作为调用链最后一环兜底。解析结果缓存 30 秒，写操作调用 `invalidate()` 立即失效，
+**切换不需要重启**。
+
+`complete_with_info()` 会返回实际使用的模型，问答上报的模型名以它为准——
+否则主用降级后会出现"回答来自降级模型、却报主用模型名"的误导。
+
+接口（写操作限管理员）：
+`GET/POST/PATCH/DELETE /models/providers`、`/models/instances`、
+`POST /models/instances/{id}/test`（连通性测试，10 秒超时，失败不抛异常）、
+`GET/PUT /models/routes`、`GET /models/changes`。
+
+本地端点只要暴露 OpenAI 兼容的 `/v1`（Ollama、vLLM）即可直接接入，不需要新写客户端。
+注意：加密入库依赖固定的 `AUTH_TOKEN_SECRET`，否则重启后旧密文解不开。
+
+## 本地模型（llama.cpp）接入
+
+系统通过 OpenAI 兼容接口接入本地推理服务；llama.cpp 的 `llama-server.exe` 自带 `/v1`，
+与 Ollama、vLLM 接法完全相同，无需新写客户端。
+
+- 启动示例（Qwen3-8B Q4_K_M，16GB 显存档）：
+  `llama-server.exe -m <gguf路径> -ngl 99 -c 16384 --host 127.0.0.1 --port 8080`
+  显存预算：BGE-M3 + 重排约占 4.5GB，8B Q4 约 5GB + 16K KV 缓存约 2GB，全量进 GPU 可行。
+  13~14GB 的模型（如 GLM-4.7-Flash Q3）需要降低 `-ngl` 部分进 CPU。
+- Qwen3 默认带思考模式，短回答会被思考耗尽 token。实例的 `extra_params`
+  填 `{"chat_template_kwargs": {"enable_thinking": false}}` 即可关闭；连通测试与正式调用都会带上。
+- 模型标识随意（llama-server 单模型服务，`model` 字段不影响路由到哪个权重）。
+- 下载源：国内走 ModelScope（`https://www.modelscope.cn/models/Qwen/Qwen3-8B-GGUF/resolve/master/Qwen3-8B-Q4_K_M.gguf`）。

@@ -170,3 +170,56 @@ def seed_users(db: Session) -> None:
             is_active=True,
         ))
     db.commit()
+
+
+def seed_models(db: Session) -> None:
+    """把 .env 里现有的远程模型幂等写入注册表，保证升级后行为不变。
+
+    只在注册表为空时写入；已存在任何提供方或路由时不改动，
+    避免覆盖用户在模型管理页做过的配置。
+    """
+    from sqlalchemy import select
+
+    from app.core.config import settings
+    from app.db.models import ModelInstance, ModelProvider, ModelRoute
+    from app.lm import registry
+
+    if not settings.openai_base_url:
+        return
+    if db.scalar(select(ModelProvider)) or db.scalar(select(ModelRoute)):
+        return
+
+    provider = ModelProvider(
+        id="mp-env", name="环境变量默认端点", kind="remote",
+        base_url=settings.openai_base_url.rstrip("/"),
+        api_key_env="OPENAI_API_KEY", timeout=settings.llm_timeout,
+        status="active", remark="由 .env 自动导入",
+    )
+    db.add(provider)
+    # 模型表之间没有定义 ORM 关系，单元工作区不知道插入顺序，必须手动落库父表
+    db.flush()
+
+    models = {
+        "chat": settings.default_llm_model,
+        "query_understanding": settings.query_understanding_model or settings.llm_default_model,
+        "context_enrichment": settings.context_enrichment_model or settings.llm_default_model,
+        "judge": settings.llm_default_model,
+    }
+    created: dict[str, ModelInstance] = {}
+    for scene, model_id in models.items():
+        if model_id in created:
+            continue
+        instance = ModelInstance(
+            id=f"mi-env-{model_id}", provider_id=provider.id, name=f"{model_id}（环境变量）",
+            model_id=model_id, capability="llm", max_tokens=settings.llm_max_tokens,
+            temperature=settings.llm_default_temperature, status="active",
+        )
+        created[model_id] = instance
+        db.add(instance)
+    db.flush()
+
+    for scene, model_id in models.items():
+        db.add(ModelRoute(id=f"mroute-env-{scene}", scene=scene,
+                          instance_id=created[model_id].id, updated_by="system"))
+    db.commit()
+    registry.invalidate()

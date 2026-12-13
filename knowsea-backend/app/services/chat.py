@@ -24,7 +24,8 @@ from app.core.injection import detect, sanitize
 from app.core.logging_utils import safe_str
 from app.core.utils import Timer, new_id
 from app.db.models import ChatMessage, ChatSession, Feedback
-from app.lm.llm import LLMError, complete, llm_available
+from app.lm.llm import LLMError, complete_with_info, llm_available
+from app.lm.registry import resolve
 from app.schemas.chat import (
     ChatRequest, ChatResponse, Citation, FeedbackCreate, TraceStep,
 )
@@ -175,17 +176,21 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
                           refuse_reason="资料未通过安全检查", used=[], model="none",
                           blocked=blocked, notes=notes)
 
-    model_name = settings.default_llm_model
-    if llm_available():
+    model_name = resolve("chat").model
+    if llm_available("chat"):
         try:
-            answer = complete(
+            answer, used_model = complete_with_info(
                 [
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": USER_TEMPLATE.format(
                         context=context, question=question)},
                 ],
-                model=model_name,
+                scene="chat",
             )
+            # 上报实际使用的模型：主用不可用时会降级，不能报成主用模型名
+            if used_model.model != model_name:
+                notes.append(f"主用模型 {model_name} 不可用，已降级到 {used_model.model}")
+            model_name = used_model.model
             notes.append(f"生成模型 {model_name}")
         except LLMError as exc:
             logger.warning("答案生成失败，降级回放原文：%s", safe_str(exc))

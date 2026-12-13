@@ -268,3 +268,74 @@ class EvaluationRun(TimestampMixin, Base):
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, comment="评测总耗时")
     details: Mapped[list] = mapped_column(JSON, default=list, comment="逐用例明细，JSON数组")
     status: Mapped[str] = mapped_column(String(20), default="completed", comment="状态：running/completed/failed")
+
+
+class ModelProvider(TimestampMixin, Base):
+    """模型提供方：一个可访问的端点（远程 API 或本地推理服务）。"""
+
+    __tablename__ = "model_providers"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "模型提供方表：远程API或本地推理端点"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="提供方ID")
+    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="显示名称")
+    kind: Mapped[str] = mapped_column(String(16), default="remote", comment="类型：remote远程/local本地")
+    base_url: Mapped[str] = mapped_column(String(255), nullable=False, comment="OpenAI兼容接口根地址")
+    api_key_env: Mapped[Optional[str]] = mapped_column(String(64), comment="密钥所在环境变量名")
+    api_key_cipher: Mapped[Optional[str]] = mapped_column(Text, comment="加密后的密钥，仅在页面填写时使用")
+    timeout: Mapped[int] = mapped_column(Integer, default=60, comment="请求超时秒数")
+    status: Mapped[str] = mapped_column(String(20), default="active", comment="状态：active启用/disabled停用")
+    remark: Mapped[Optional[str]] = mapped_column(String(255), comment="备注")
+
+
+class ModelInstance(TimestampMixin, Base):
+    """模型实例：某个提供方下的具体模型。"""
+
+    __tablename__ = "model_instances"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "模型实例表：提供方下的具体模型"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="实例ID")
+    provider_id: Mapped[str] = mapped_column(
+        ForeignKey("model_providers.id"), index=True, comment="所属提供方ID"
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="显示名称")
+    model_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="接口使用的模型标识")
+    capability: Mapped[str] = mapped_column(String(16), default="llm", comment="能力：llm/embedding/rerank")
+    max_tokens: Mapped[int] = mapped_column(Integer, default=1200, comment="单次生成上限")
+    temperature: Mapped[float] = mapped_column(Float, default=0.1, comment="采样温度")
+    extra_params: Mapped[dict] = mapped_column(JSON, default=dict, comment="附加请求参数，如关闭思考模式")
+    status: Mapped[str] = mapped_column(String(20), default="active", comment="状态：active启用/disabled停用")
+    remark: Mapped[Optional[str]] = mapped_column(String(255), comment="备注")
+
+
+class ModelRoute(TimestampMixin, Base):
+    """场景路由：某个业务场景用哪个实例，失败时降级到哪个。"""
+
+    __tablename__ = "model_routes"
+    __table_args__ = (
+        UniqueConstraint("scene", name="uq_model_routes_scene"),
+        {**TABLE_OPTIONS, "comment": "场景路由表：场景与模型实例的对应关系及降级"},
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="路由ID")
+    scene: Mapped[str] = mapped_column(String(32), nullable=False, comment="场景标识")
+    instance_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("model_instances.id"), comment="主用实例ID，为空表示回落全局配置"
+    )
+    fallback_instance_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("model_instances.id"), comment="降级实例ID"
+    )
+    updated_by: Mapped[Optional[str]] = mapped_column(String(64), comment="最近修改人")
+
+
+class ModelChangeLog(TimestampMixin, Base):
+    """模型变更记录：谁在什么时候把哪个场景切到了哪个模型。"""
+
+    __tablename__ = "model_change_logs"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "模型变更记录表：模型与路由的变更审计"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="记录ID")
+    scene: Mapped[Optional[str]] = mapped_column(String(32), comment="场景标识，实例改动时为空")
+    action: Mapped[str] = mapped_column(String(32), comment="动作：create/update/delete/route/test")
+    target: Mapped[str] = mapped_column(String(64), comment="变更对象：provider/instance/route")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict, comment="变更前后摘要，JSON对象")
+    operator: Mapped[Optional[str]] = mapped_column(String(64), comment="操作人")
