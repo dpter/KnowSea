@@ -94,7 +94,7 @@ export const menuGroups: MenuGroup[] = [
     children: [
       { id: 'chat', title: '智能问答', icon: 'ChatDotRound', pages: [
         { id: 'workbench', title: '对话工作台', icon: 'ChatDotRound', view: 'chat' },
-        { id: 'history', title: '会话记录', icon: 'Clock' },
+        { id: 'history', title: '会话记录', icon: 'Clock', view: 'chatHistory' },
       ] },
       { id: 'integration', title: '业务集成', icon: 'Connection', pages: [
         { id: 'scenarios', title: '接入场景', icon: 'Grid' },

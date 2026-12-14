@@ -1,16 +1,16 @@
 <script setup lang="ts">
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { documentApi, knowledgeApi } from '@/api'
-import type { ChunkItem, ChunkStats, KnowledgeBase, Page } from '@/api/types'
+import { documentApi } from '@/api'
+import type { ChunkItem, ChunkStats, Page } from '@/api/types'
 
 const route = useRoute()
 const loading = ref(false)
 const rows = ref<ChunkItem[]>([])
 const total = ref(0)
 const stats = ref<ChunkStats | null>(null)
-const kbs = ref<KnowledgeBase[]>([])
 const page = ref(1)
 const size = ref(20)
 
@@ -21,7 +21,7 @@ const statusType = (s: string) => s === 'ready' ? 'success' : s === 'failed' ? '
 async function load() {
   loading.value = true
   try {
-    const [result, s, kbResult] = await Promise.all([
+    const [result, s] = await Promise.all([
       documentApi.chunks({
         keyword: filters.keyword || undefined,
         kb_id: filters.kb_id || undefined,
@@ -30,12 +30,10 @@ async function load() {
         page: page.value, size: size.value,
       }),
       documentApi.chunkStats(),
-      knowledgeApi.listKb({ page: 1, size: 100 }),
     ])
     rows.value = (result as Page<ChunkItem>).items
     total.value = (result as Page<ChunkItem>).total
     stats.value = s
-    kbs.value = kbResult.items
   } catch (e: any) {
     ElMessage.error(`加载切片失败：${e?.message || '未知错误'}`)
   } finally {
@@ -53,9 +51,6 @@ function onPage(p: number) {
   load()
 }
 
-function kbName(id: string) {
-  return kbs.value.find(k => k.id === id)?.name || id
-}
 
 function summary(v: string | number) {
   return String(v ?? 0)
@@ -122,10 +117,8 @@ onMounted(() => {
       <div class="filters">
         <el-input v-model="filters.keyword" placeholder="搜索切片内容" clearable style="width: 280px"
           @keyup.enter="search" />
-        <el-select v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 200px"
-          @change="search">
-          <el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" />
-        </el-select>
+        <KnowledgeSelect v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 200px"
+          @change="search" />
         <el-select v-model="filters.vector_status" clearable placeholder="全部向量状态" style="width: 160px"
           @change="search">
           <el-option label="就绪" value="ready" />
@@ -146,7 +139,7 @@ onMounted(() => {
           <template #default="{ row }">{{ row.document_title || row.document_id }}</template>
         </el-table-column>
         <el-table-column label="知识库" min-width="130" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.kb_name || kbName(row.kb_id) }}</template>
+          <template #default="{ row }">{{ row.kb_name || row.kb_id }}</template>
         </el-table-column>
         <el-table-column label="页码 / 章节" width="140" show-overflow-tooltip>
           <template #default="{ row }">

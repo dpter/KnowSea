@@ -46,6 +46,7 @@ def enqueue_evaluation(db: Session, eval_set: EvaluationSet, config: dict, reque
     effective = retrieval_config.resolve(kb_ids[0] if len(kb_ids) == 1 else None, db,
                                          depth=config.get("depth"), overrides=config)
     snapshot = {key: effective[key] for key in ("depth", *retrieval_config.SEARCH_FIELDS)}
+    snapshot["evaluation_mode"] = config.get("evaluation_mode", "end_to_end")
     run = EvaluationRun(
         id=new_id("run"), set_id=eval_set.id, requested_by=requested_by,
         config_snapshot=snapshot, status="queued", case_count=count, completed_cases=0,
@@ -120,10 +121,14 @@ def _execute(run_id: str, stop: Event) -> None:
             if not cases:
                 raise EvaluationStopped("评测集没有可用题目")
             kb_ids = list(eval_set.kb_ids or [])
-            config = dict(run.config_snapshot or {})
+            config = {**(run.config_snapshot or {}), "set_version": eval_set.version, "kb_ids": kb_ids}
             # 此后不再用加载评测题目的数据库会话。
         progress(0, case_count=len(cases))
         result = evaluate_cases(cases, kb_ids, config, access, SessionLocal, progress)
+        # 旧库分数列 NOT NULL。仅在落库边界填兼容值；读时以快照的样本数为准。
+        for key in result.get("config_snapshot", {}).get("metric_stats", {}):
+            if result[key] is None:
+                result[key] = 0.0
         _update_running(run_id, **result, status="completed", lease_expires_at=None)
     except EvaluationStopped as exc:
         _update_running(run_id, status="failed", error_message=str(exc), lease_expires_at=None)

@@ -7,6 +7,20 @@ export interface Page<T> {
   size: number
 }
 
+export interface SessionSummary {
+  id: string
+  title: string
+  created_at: string
+  kb_id?: string | null
+  kb_name?: string | null
+  question?: string
+  hits?: number
+  model?: string | null
+  token?: number | null
+  latency_ms?: number | null
+  feedback?: string | null
+}
+
 export interface KnowledgeBase {
   id: string
   name: string
@@ -342,6 +356,7 @@ export interface RetrievalConfigItem extends RetrievalDepth {
 export type EvaluationRunStatus = 'queued' | 'running' | 'completed' | 'failed'
 
 export interface EvalRunItem {
+  metric_stats?: Record<string, { count: number; coverage: number }>
   id: string
   set_id: string
   config_snapshot: Record<string, any>
@@ -372,6 +387,7 @@ export interface EvalCase {
 }
 
 export interface EvalSetDetail extends EvaluationSetItem {
+  kb_names?: string[]
   case_count: number
   refuse_count: number
 }
@@ -382,8 +398,11 @@ export interface EvalCaseDetail {
   expected_docs: string[]
   hits?: { chunk_id: string; document_title: string; score: number }[]
   rank?: number | null
-  answer: string
-  refused: boolean
+  answer: string | null
+  refused: boolean | null
+  model?: string | null
+  query?: string
+  notes?: string[]
   should_refuse: boolean
   scores?: Record<string, number | string | null> | null
 }

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from contextvars import ContextVar
 from typing import Any
@@ -151,9 +152,11 @@ def rerank_docs(question: str, docs: list[dict[str, Any]]) -> tuple[list[dict[st
         if isinstance(scores, float):
             scores = [scores]
         scored = []
-        for doc, score in zip(docs, scores):
+        for doc, score in zip(docs, scores, strict=True):
             item = dict(doc)
             value = float(score)
+            if not math.isfinite(value):
+                raise ValueError("重排返回了无效分数")
             item["score"] = value
             item["rerank_score"] = value
             scored.append(item)

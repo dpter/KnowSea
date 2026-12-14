@@ -1,14 +1,15 @@
 """问答与反馈接口。"""
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import current_scope
 from app.api.feedback import _serialize
 from app.core.auth import AccessScope
 from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import get_db
-from app.db.models import ChatMessage, ChatSession, Feedback
+from app.db.models import ChatMessage, ChatSession, Feedback, KnowledgeBase
 from app.schemas.chat import ChatRequest, ChatResponse, FeedbackCreate
 from app.services.chat import chat, create_feedback, message_order
 
@@ -42,6 +43,37 @@ def list_sessions(
     sessions = query.order_by(ChatSession.created_at.desc()).all()
     return [{"id": s.id, "title": s.title, "user": s.user, "kb_id": s.kb_id,
              "created_at": s.created_at} for s in sessions]
+
+
+@router.get("/sessions/page", summary="分页会话列表；可携带首轮问答摘要")
+def session_page(
+    page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100),
+    summary: bool = False, db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope),
+):
+    criteria = [] if scope.is_admin else [ChatSession.user == scope.username]
+    total = db.scalar(select(func.count()).select_from(ChatSession).where(*criteria))
+    stmt = select(ChatSession).where(*criteria).order_by(ChatSession.created_at.desc(), ChatSession.id.desc())
+    sessions = db.scalars(stmt.offset((page - 1) * size).limit(size)).all()
+    items = {s.id: {"id": s.id, "title": s.title, "kb_id": s.kb_id, "created_at": s.created_at}
+             for s in sessions}
+    if summary and items:
+        # 先在当前页内按历史消息相同的顺序取首问/首答 ID，再回表；不拉取整段历史或轨迹。
+        def first(role):
+            return (select(ChatMessage.id).where(ChatMessage.session_id == ChatSession.id,
+                                                ChatMessage.role == role)
+                    .order_by(*message_order()).limit(1).correlate(ChatSession).scalar_subquery())
+
+        question, answer = aliased(ChatMessage), aliased(ChatMessage)
+        rows = db.execute(select(ChatSession.id, question.content, answer.citations, answer.model,
+                                 answer.token, answer.latency_ms, answer.feedback, KnowledgeBase.name)
+                          .select_from(ChatSession).outerjoin(question, question.id == first("user"))
+                          .outerjoin(answer, answer.id == first("assistant"))
+                          .outerjoin(KnowledgeBase, KnowledgeBase.id == ChatSession.kb_id)
+                          .where(ChatSession.id.in_(items), *criteria))
+        for ident, content, refs, model, token, latency, feedback, name in rows:
+            items[ident].update(question=content or items[ident]["title"], hits=len(refs or []),
+                                model=model, token=token, latency_ms=latency, feedback=feedback, kb_name=name)
+    return {"items": list(items.values()), "page": page, "size": size, "total": total}
 
 
 def _session(db: Session, scope: AccessScope, session_id: str) -> ChatSession:

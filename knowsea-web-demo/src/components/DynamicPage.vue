@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import EChart from './EChart.vue'
 import { iconMap } from '@/data/menu'
 import type {
   ChartSection, FormSection, PageConfig, StatsSection, StepsSection,
@@ -9,6 +8,7 @@ import type {
   DescriptionSection, AlertSection, CodeSection
 } from '@/data/pageTypes'
 
+const EChart = defineAsyncComponent(() => import('./EChart.vue'))
 const props = defineProps<{ config: PageConfig; live?: boolean }>()
 
 const PALETTE = ['#2f6bff', '#00a8a8', '#7b61ff', '#ff9f43', '#ff5c7c', '#24b47e']

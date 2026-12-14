@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from app.core.config import BASE_DIR, settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.core.utils import new_id
 from app.db.base import SessionLocal
+from app.db.leases import LeaseLost, deadline, heartbeat, now, renew
 from app.db.models import Connector, ConnectorSource, Document, KnowledgeBase, SyncRun
 from app.db.publication import connector_source_id
 from app.import_process.source import BUFFER_SIZE, stage_upload, supported_suffixes
@@ -60,12 +61,13 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _ingest_file(db: Session, connector: Connector, path: Path, counts: dict[str, int]) -> tuple[str, str] | None:
+def _ingest_file(db: Session, connector: Connector, run: SyncRun, path: Path, counts: dict[str, int]) -> tuple[str, str] | None:
     """处理一个文件并更新计数；返回需要执行的 (任务ID, 文档ID) 或 None。"""
     if path.stat().st_size > settings.max_upload_mb * BUFFER_SIZE:
         counts["rejected"] += 1
         return None
     digest = _digest(path)
+    renew(db, SyncRun, run.id, run.execution_id)
     kb_id = connector.kb_id
     origin = str(path)
     key = connector_source_id(kb_id, origin)
@@ -145,7 +147,15 @@ def run_sync(connector_id: str, run_id: str) -> None:
     counts = {key: 0 for key in ("scanned", "created", "updated", "unchanged", "duplicates", "rejected")}
     pending: list[tuple[str, str]] = []
     message = None
-    with SessionLocal() as db:
+    execution_id = new_id("sync", 32)
+    with SessionLocal.begin() as claim:
+        changed = claim.execute(update(SyncRun).where(
+            SyncRun.id == run_id, SyncRun.connector_id == connector_id, SyncRun.status == "running",
+            SyncRun.execution_id.is_(None), SyncRun.lease_expires_at > now(),
+        ).values(execution_id=execution_id, lease_expires_at=deadline()))
+        if changed.rowcount != 1:
+            return
+    with SessionLocal() as db, heartbeat(SessionLocal, SyncRun, run_id, execution_id):
         connector = db.get(Connector, connector_id)
         run = db.get(SyncRun, run_id)
         if connector is None or run is None:
@@ -154,15 +164,23 @@ def run_sync(connector_id: str, run_id: str) -> None:
             files = scan(resolve_path(connector.path), connector.recursive)
             counts["scanned"] = len(files)
             for path in files:
-                outcome = _ingest_file(db, connector, path, counts)
+                outcome = _ingest_file(db, connector, run, path, counts)
                 if outcome:
                     pending.append(outcome)
+        except LeaseLost:
+            return
         except Exception as exc:
+            db.rollback()
             run.status = "failed"
             message = f"同步中断：{type(exc).__name__}"
             logger.exception("连接器同步失败：connector=%s", connector_id)
         else:
             run.status = "success"
+        try:
+            renew(db, SyncRun, run_id, execution_id)
+        except LeaseLost:
+            return
+        run.lease_expires_at = None
         for key, value in counts.items():
             setattr(run, key, value)
         run.message = message
@@ -179,11 +197,17 @@ def start_sync(db: Session, connector: Connector) -> SyncRun:
     if connector.status != "active":
         raise ConflictError("连接器已停用", code="CONNECTOR_PAUSED")
     resolve_path(connector.path)  # 目录失效时直接报错，不留下失败的同步记录
+    # 同一连接器的并发登记串行化；SQLite 不支持 SELECT FOR UPDATE。
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(update(Connector).where(Connector.id == connector.id).values(status=Connector.status))
+    current = db.get(Connector, connector.id, with_for_update=True, populate_existing=True)
+    if not current or current.status != "active":
+        raise ConflictError("连接器已停用", code="CONNECTOR_PAUSED")
     running = db.scalar(select(SyncRun.id).where(
-        SyncRun.connector_id == connector.id, SyncRun.status == "running").limit(1))
+        SyncRun.connector_id == connector.id, SyncRun.status == "running").limit(1).with_for_update())
     if running:
         raise ConflictError("该连接器正在同步中", code="SYNC_RUNNING")
-    run = SyncRun(id=new_id("sync", 16), connector_id=connector.id, status="running")
+    run = SyncRun(id=new_id("sync", 16), connector_id=connector.id, status="running", lease_expires_at=deadline())
     db.add(run)
     db.flush()
     return run
@@ -195,13 +219,12 @@ def launch_sync(run: SyncRun) -> None:
 
 
 def close_stale_runs(db: Session) -> int:
-    """启动时把上次进程退出时留下的"同步中"记录标记为失败。"""
-    stale = db.scalars(select(SyncRun).where(SyncRun.status == "running")).all()
-    for run in stale:
-        run.status, run.message = "failed", "服务重启，同步被中断；可重新执行同步"
-    if stale:
-        db.commit()
-    return len(stale)
+    """只关闭已过期或旧版没有租约的同步记录。"""
+    changed = db.execute(update(SyncRun).where(SyncRun.status == "running", or_(
+        SyncRun.lease_expires_at.is_(None), SyncRun.lease_expires_at <= now(),
+    )).values(status="failed", message="同步租约已过期，可重新执行同步").execution_options(synchronize_session=False))
+    db.commit()
+    return changed.rowcount
 
 
 def connector_stats(db: Session) -> dict:

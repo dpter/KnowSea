@@ -6,17 +6,18 @@ import * as vue from 'vue'
 import ts from 'typescript'
 
 // 用 Vue 自己的编译器和响应式状态执行页面 setup；不挂载 DOM，也不连接后台。
-function setupPage(t, name, api, props = {}) {
+function setupPage(t, name, api, props = {}, folder = 'views') {
   const filename = `${name}.vue`
-  const source = readFileSync(new URL(`../src/views/${filename}`, import.meta.url), 'utf8')
+  const source = readFileSync(new URL(`../src/${folder}/${filename}`, import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename })
   const script = compileScript(descriptor, { id: name })
   const modules = {
-    vue: { ...vue, onMounted() {} },
+    vue: { ...vue, onMounted() {}, useModel: (props, key) => vue.toRef(props, key) },
     'element-plus': {
       ElMessage: { info() {}, warning() {}, error: assert.fail, success() {} },
       ElMessageBox: { prompt: async () => ({ value: '  应为 500 元  ' }), confirm: async () => {} },
     },
+    '@/components/KnowledgeSelect.vue': {},
     '@/api': api, '@/data/menu': {}, '@/api/client': {}, '@/api/urls': {},
     '@/stores/auth': { auth: { isAdmin: vue.ref(true) } },
     '@/composables/useEvaluationRuns': {
@@ -141,4 +142,73 @@ test('看板区分零与缺失值，加载中、加载失败和实时状态都�
   await assert.rejects(hydratePageConfig(path, base), /offline/)
   assert.equal(base.sections.length, 1)
   assert.ok(base.sections[0].items.every(c => c.value === '—' && !c.trend))
+})
+
+test('会话摘要每页一次请求，仅打开详情时拉取消息，迟到响应不会覆盖新页', async t => {
+  const pages = [], details = []
+  const pending = Promise.withResolvers()
+  const page = setupPage(t, 'ChatHistoryPage', { chatApi: {
+    sessionPage: async (n, size, summary) => {
+      pages.push([n, size, summary])
+      if (n === 1) return pending.promise
+      return { items: [{ id: 'B' }], total: 21 }
+    },
+    messages: async id => { details.push(id); return history(id) },
+  } })
+  const first = page.load(1)
+  await page.load(2)
+  pending.resolve({ items: [{ id: 'A' }], total: 21 })
+  await first
+  assert.equal(page.rows.value[0].id, 'B')
+  assert.deepEqual(pages, [[1, 20, true], [2, 20, true]])
+  assert.deepEqual(details, [])
+  await page.show('B')
+  assert.deepEqual(details, ['B'])
+})
+
+test('检索、生成评测分别提交并筛选各自的运行结果', async t => {
+  for (const [mode, expected] of [['retrieval', 'retrieval'], ['generation', 'end_to_end']]) {
+    const sent = []
+    const page = setupPage(t, 'EvaluationCenterPage', { evaluationApi: {
+      run: async (id, config) => sent.push([id, config.evaluation_mode]),
+    } }, { mode })
+    page.sets.value = [{ id: 'gold', case_count: 2 }]
+    page.selectedSet.value = 'gold'
+    page.runs.value = ['retrieval', 'end_to_end'].map(evaluation_mode => ({
+      set_id: 'gold', status: 'completed', config_snapshot: { evaluation_mode },
+    }))
+    await page.runEval()
+    assert.deepEqual(sent, [['gold', expected]])
+    assert.equal(page.currentRuns.value.length, 1)
+    assert.equal(page.latest.value.config_snapshot.evaluation_mode, expected)
+    assert.equal(page.pct(null), '—')
+    assert.equal(page.pct(0), '0.0%')
+  }
+})
+
+test('知识库选择器分页保留已选项，重复请求合并，旧搜索不覆盖新结果', async t => {
+  const pending = Promise.withResolvers()
+  const calls = []
+  const props = vue.reactive({ modelValue: [], activeOnly: true })
+  const picker = setupPage(t, 'KnowledgeSelect', { knowledgeApi: {
+    async listKb(params, signal) {
+      calls.push({ ...params, signal })
+      if (params.keyword === '旧') return pending.promise
+      return { items: [{ id: params.page === 1 ? 'kb1' : 'kb101' }], total: 101 }
+    },
+  } }, props, 'components')
+  await picker.load()
+  await picker.load()
+  assert.equal(calls.length, 1)
+  props.modelValue = ['kb1']
+  await vue.nextTick()
+  const old = picker.load('旧')
+  await picker.load('', 4)
+  pending.resolve({ items: [{ id: 'stale' }], total: 1 })
+  await old
+  assert.equal(calls[1].signal.aborted, true)
+  assert.equal(calls[2].active_only, 'true')
+  assert.equal(picker.options.value[0].id, 'kb101')
+  assert.equal(picker.retained.value[0].id, 'kb1')
+  assert.equal(picker.total.value, 101)
 })

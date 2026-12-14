@@ -14,11 +14,18 @@ class Timer:
 
     def __init__(self) -> None:
         self.start = 0.0
-        self.elapsed_ms = 0
+        self.end: float | None = None
+
+    @property
+    def elapsed_ms(self) -> int:
+        # 提前返回（如拒答、无候选）时也能读取已用时间。
+        end = self.end if self.end is not None else time.perf_counter()
+        return int((end - self.start) * 1000) if self.start else 0
 
     def __enter__(self) -> "Timer":
+        self.end = None
         self.start = time.perf_counter()
         return self
 
     def __exit__(self, *args) -> None:
-        self.elapsed_ms = int((time.perf_counter() - self.start) * 1000)
+        self.end = time.perf_counter()

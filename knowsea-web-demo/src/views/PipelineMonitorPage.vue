@@ -1,17 +1,17 @@
 <script setup lang="ts">
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { documentApi, knowledgeApi } from '@/api'
+import { documentApi } from '@/api'
 import IngestTaskDialog from '@/components/IngestTaskDialog.vue'
-import type { JobItem, JobStats, KnowledgeBase, Page } from '@/api/types'
+import type { JobItem, JobStats, Page } from '@/api/types'
 
 const router = useRouter()
 const loading = ref(false)
 const rows = ref<JobItem[]>([])
 const total = ref(0)
 const stats = ref<JobStats | null>(null)
-const kbs = ref<KnowledgeBase[]>([])
 const page = ref(1)
 const size = ref(20)
 
@@ -36,7 +36,7 @@ const stageLabel = (s: string) => ({
 async function load() {
   loading.value = true
   try {
-    const [result, s, kbResult] = await Promise.all([
+    const [result, s] = await Promise.all([
       documentApi.jobs({
         keyword: filters.keyword || undefined,
         kb_id: filters.kb_id || undefined,
@@ -45,12 +45,10 @@ async function load() {
         page: page.value, size: size.value,
       }),
       documentApi.jobStats(),
-      knowledgeApi.listKb({ page: 1, size: 100 }),
     ])
     rows.value = (result as Page<JobItem>).items
     total.value = (result as Page<JobItem>).total
     stats.value = s
-    kbs.value = kbResult.items
   } catch (e: any) {
     ElMessage.error(`加载任务失败：${e?.message || '未知错误'}`)
   } finally {
@@ -107,9 +105,7 @@ onMounted(load)
           <el-option label="文件上传" value="upload" />
           <el-option label="业务系统接入" value="connector" />
         </el-select>
-        <el-select v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 180px" @change="search">
-          <el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" />
-        </el-select>
+        <KnowledgeSelect v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 180px" @change="search" />
         <el-select v-model="filters.status" clearable placeholder="全部状态" style="width: 140px" @change="search">
           <el-option v-for="(label, key) in statusLabel" :key="key" :label="label" :value="key" />
         </el-select>

@@ -1,14 +1,14 @@
 <script setup lang="ts">
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { documentApi, knowledgeApi } from '@/api'
-import type { DocumentItem, DocumentStats, KnowledgeBase, Page } from '@/api/types'
+import { documentApi } from '@/api'
+import type { DocumentItem, DocumentStats, Page } from '@/api/types'
 
 const loading = ref(false)
 const rows = ref<DocumentItem[]>([])
 const total = ref(0)
 const stats = ref<DocumentStats | null>(null)
-const kbs = ref<KnowledgeBase[]>([])
 const page = ref(1)
 const size = ref(20)
 
@@ -25,7 +25,7 @@ const levelType = (level: string) => level === '机密' ? 'danger' : level === '
 async function load() {
   loading.value = true
   try {
-    const [result, s, kbResult] = await Promise.all([
+    const [result, s] = await Promise.all([
       documentApi.manage({
         keyword: filters.keyword || undefined,
         kb_id: filters.kb_id || undefined,
@@ -33,12 +33,10 @@ async function load() {
         page: page.value, size: size.value,
       }),
       documentApi.manageStats(),
-      knowledgeApi.listKb({ page: 1, size: 100 }),
     ])
     rows.value = (result as Page<DocumentItem>).items
     total.value = (result as Page<DocumentItem>).total
     stats.value = s
-    kbs.value = kbResult.items
   } catch (e: any) {
     ElMessage.error(`加载文档失败：${e?.message || '未知错误'}`)
   } finally {
@@ -48,7 +46,6 @@ async function load() {
 
 function search() { page.value = 1; load() }
 function onPage(p: number) { page.value = p; load() }
-function kbName(id: string) { return kbs.value.find(k => k.id === id)?.name || id }
 function validText(v?: string | null) { return v || '长期' }
 
 onMounted(load)
@@ -78,9 +75,7 @@ onMounted(load)
       <div class="filters">
         <el-input v-model="filters.keyword" placeholder="搜索文档名称或上传人" clearable style="width: 260px"
           @keyup.enter="search" />
-        <el-select v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 190px" @change="search">
-          <el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" />
-        </el-select>
+        <KnowledgeSelect v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 190px" @change="search" />
         <el-select v-model="filters.status" clearable placeholder="全部状态" style="width: 150px" @change="search">
           <el-option label="已生效" value="ready" />
           <el-option label="上传中" value="uploaded" />
@@ -95,7 +90,7 @@ onMounted(load)
           <template #default="{ row }">{{ row.title }}</template>
         </el-table-column>
         <el-table-column label="知识库" min-width="130" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.kb_name || kbName(row.kb_id) }}</template>
+          <template #default="{ row }">{{ row.kb_name || row.kb_id }}</template>
         </el-table-column>
         <el-table-column label="版本" width="85">
           <template #default="{ row }">{{ row.version }}</template>

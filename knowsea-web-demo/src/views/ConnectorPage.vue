@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { connectorApi, knowledgeApi } from '@/api'
-import type { ConnectorItem, KnowledgeBase, SyncRunItem, SyncStats } from '@/api/types'
+import { connectorApi } from '@/api'
+import type { ConnectorItem, SyncRunItem, SyncStats } from '@/api/types'
 
 const props = defineProps<{ mode: 'connectors' | 'sync' }>()
 
@@ -13,7 +14,6 @@ const TITLES: Record<string, [string, string]> = {
 
 const loading = ref(false)
 const connectors = ref<ConnectorItem[]>([])
-const kbs = ref<KnowledgeBase[]>([])
 const runs = ref<SyncRunItem[]>([])
 const stats = ref<SyncStats | null>(null)
 const editing = ref<ConnectorItem | null>(null)
@@ -23,16 +23,14 @@ const form = reactive({
 
 const anyRunning = computed(() => runs.value.some(r => r.status === 'running'))
 const fmt = (v?: string | null) => v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '尚未同步'
-const kbName = (id: string) => kbs.value.find(k => k.id === id)?.name || id
 const seconds = (ms: number) => (ms ? `${(ms / 1000).toFixed(1)}s` : '—')
 
 async function load() {
   try {
-    const [c, k, r, s] = await Promise.all([
-      connectorApi.list(), knowledgeApi.listKb({ size: 100 }), connectorApi.syncRuns(), connectorApi.syncStats(),
+    const [c, r, s] = await Promise.all([
+      connectorApi.list(), connectorApi.syncRuns(), connectorApi.syncStats(),
     ])
     connectors.value = c
-    kbs.value = k.items
     runs.value = r
     stats.value = s
   } catch (e: any) {
@@ -48,7 +46,7 @@ async function reload() {
 function open(item?: ConnectorItem) {
   editing.value = item || null
   Object.assign(form, {
-    visible: true, name: item?.name || '', kb_id: item?.kb_id || kbs.value[0]?.id || '', path: item?.path || '',
+    visible: true, name: item?.name || '', kb_id: item?.kb_id || '', path: item?.path || '',
     recursive: item ? item.recursive : true, security_level: item?.security_level || '内部',
     department: item?.department || '', tags: (item?.tags || []).join(', '),
   })
@@ -130,7 +128,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
         <el-table :data="connectors" size="small" border>
           <el-table-column label="名称" min-width="160"><template #default="{ row }"><span class="name">{{ row.name }}</span></template></el-table-column>
           <el-table-column label="类型" width="100"><template #default="{ row }">本地目录</template></el-table-column>
-          <el-table-column label="同步到" min-width="140"><template #default="{ row }">{{ row.kb_name || kbName(row.kb_id) }}</template></el-table-column>
+          <el-table-column label="同步到" min-width="140"><template #default="{ row }">{{ row.kb_name || row.kb_id }}</template></el-table-column>
           <el-table-column label="来源目录" min-width="240" show-overflow-tooltip>
             <template #default="{ row }"><span class="mono">{{ row.path }}</span><span v-if="!row.recursive" class="sub">（不含子目录）</span></template>
           </el-table-column>
@@ -189,9 +187,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
       <el-form label-width="96px" label-position="left">
         <el-form-item label="名称"><el-input v-model="form.name" placeholder="例如：制度文件目录" /></el-form-item>
         <el-form-item label="同步到">
-          <el-select v-model="form.kb_id" :disabled="!!editing" style="width: 100%">
-            <el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" />
-          </el-select>
+          <KnowledgeSelect v-model="form.kb_id" :disabled="!!editing" style="width: 100%" active-only select-first />
         </el-form-item>
         <el-form-item label="来源目录"><el-input v-model="form.path" placeholder="服务器上的文件夹路径，例如 D:\\docs\\policy" /></el-form-item>
         <el-form-item label="包含子目录"><el-switch v-model="form.recursive" /></el-form-item>

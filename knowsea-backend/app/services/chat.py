@@ -164,6 +164,15 @@ class Generation:
     blocked: int = 0
     tokens: int = 0
     notes: list[str] = field(default_factory=list)
+    context: str = ""
+
+
+def plan_refusal(plan: QueryPlan) -> Generation | None:
+    if not plan.searchable:
+        return Generation("我是企业知识库问答助手，只能回答知识库范围内的问题。", True, "非知识库问题", [], "none")
+    if plan.clarify:
+        return Generation(REFUSAL_CLARIFY.format(clarify=plan.clarify), True, "问题需要澄清", [], "none")
+    return None
 
 
 def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generation:
@@ -221,12 +230,13 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
         notes.append("未配置大模型，降级回放原文")
 
     return Generation(answer=answer, refused=False, refuse_reason=None, used=used,
-                      model=model_name, blocked=blocked, tokens=tokens, notes=notes)
+                      model=model_name, blocked=blocked, tokens=tokens, notes=notes, context=context)
 
 
 def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -> ChatResponse:
     with Timer() as timer:
         history = _load_history(db, request.session_id)
+        db.rollback()  # 只读阶段结束，查询理解不占用请求连接
         plan: QueryPlan = understand(request.question, history)
 
         trace: list[TraceStep] = [
@@ -236,17 +246,11 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
             trace.append(TraceStep(stage="过滤条件", detail=str(plan.filters), cost_ms=0))
 
         # 闲聊 / 越界问题不进检索，直接说明边界
-        if not plan.searchable:
-            answer = "我是企业知识库问答助手，只能回答知识库范围内的问题。"
-            return _persist(db, request, answer, refused=True, refuse_reason="非知识库问题",
+        early = plan_refusal(plan)
+        if early:
+            return _persist(db, request, early.answer, refused=True, refuse_reason=early.refuse_reason,
                             citations=[], retrieved=[], trace=trace,
-                            token=0, confidence=0.0, timer=timer, access=access)
-
-        if plan.clarify:
-            answer = REFUSAL_CLARIFY.format(clarify=plan.clarify)
-            return _persist(db, request, answer, refused=True, refuse_reason="问题需要澄清",
-                            citations=[], retrieved=[], trace=trace,
-                            token=0, confidence=0.0, timer=timer, access=access)
+                            token=0, confidence=0.0, timer=timer, access=access, model=early.model)
 
         # 按知识库解析检索档位（fast / standard / deep）。少了这一步，
         # 检索配置页上选的档位只对检索调试接口和评测生效，问答主链路完全用不到。
@@ -266,14 +270,8 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
         search_result = retriever.search(db, search_request, access=access)
 
         chunks = search_result.chunks
-        if chunks:
-            # 命中计数是"从未命中"治理指标唯一的数据来源，不记就永远是 0。
-            # coalesce 兜住历史行：补列时没有默认值，旧数据这一列可能是 NULL
-            db.execute(
-                update(Chunk)
-                .where(Chunk.id.in_([c.chunk_id for c in chunks]))
-                .values(hit_count=func.coalesce(Chunk.hit_count, 0) + 1)
-            )
+        db.rollback()  # 检索结果是独立 DTO，不持有 ORM 对象
+        hit_ids = {c.chunk_id for c in chunks}
         best = chunks[0].score if chunks else 0.0
         # 重排分数更能反映"这条证据能不能回答问题"，优先用它判断接地性
         confidence = chunks[0].rerank_score if chunks and chunks[0].rerank_score is not None else best
@@ -300,7 +298,7 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
             trace.append(TraceStep(stage="拒答",
                                    detail=f"{generation.refuse_reason}，未调用大模型", cost_ms=0))
             return _persist(db, request, generation.answer, refused=True,
-                            refuse_reason=generation.refuse_reason,
+                            refuse_reason=generation.refuse_reason, hit_ids=hit_ids, model=generation.model,
                             citations=[], retrieved=[], trace=trace,
                             token=0, confidence=0.0, timer=timer, access=access)
 
@@ -315,7 +313,7 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
                     citations=citations, retrieved=used, trace=trace,
                     # token 用接口返回的真实 usage，不用 len(answer)*2 估算值冒充
                     token=generation.tokens, confidence=confidence, timer=timer,
-                    access=access, model=generation.model)
+                    access=access, model=generation.model, hit_ids=hit_ids)
 
 
 def _persist(
@@ -333,8 +331,10 @@ def _persist(
     timer,
     access: AccessScope | None = None,
     model: str | None = None,
+    hit_ids: set[str] | None = None,
 ) -> ChatResponse:
     """会话与消息落库；用户身份取自认证态，不接受客户端传入。"""
+    latency_ms = timer.elapsed_ms
     session_id = request.session_id
     session = db.get(ChatSession, session_id) if session_id else None
     if session is None:
@@ -360,10 +360,14 @@ def _persist(
         id=assistant_id, session_id=session_id, role="assistant", turn_no=turn, kb_id=kb_id, content=answer,
         citations=[c.model_dump() for c in citations],
         model=model or settings.default_llm_model, token=token,
-        latency_ms=timer.elapsed_ms, confidence=confidence,
+        latency_ms=latency_ms, confidence=confidence,
         trace=[step.model_dump() for step in trace],
         refuse_reason=refuse_reason,
     ))
+    if hit_ids:
+        # 命中按检索结果（含拒答前的候选）去重，和消息原子提交。
+        db.execute(update(Chunk).where(Chunk.id.in_(hit_ids))
+                   .values(hit_count=func.coalesce(Chunk.hit_count, 0) + 1))
     db.commit()
 
     return ChatResponse(
@@ -377,7 +381,7 @@ def _persist(
         trace=trace,
         model=model or settings.default_llm_model,
         token=token,
-        latency_ms=timer.elapsed_ms,
+        latency_ms=latency_ms,
     )
 
 

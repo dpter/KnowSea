@@ -52,6 +52,7 @@ class EvaluationJobTests(TestCase):
                 yield db
 
         self.enterContext(patch.object(jobs, "SessionLocal", self.sessions))
+        self.enterContext(patch("app.services.query_understanding.llm_available", return_value=False))
         self.enterContext(patch.object(settings, "auth_enabled", True))
         self.enterContext(patch.dict(app.dependency_overrides, {
             get_db: database, current_scope: lambda: self.scope,
@@ -198,7 +199,7 @@ class EvaluationJobTests(TestCase):
         def answer(question, chunks):
             self.assertEqual(self.engine.pool.checkedout(), 0)
             self.assertEqual(len(chunks), 6)
-            return SimpleNamespace(answer="答案", used=[], refused=question == "无依据问题")
+            return SimpleNamespace(answer="答案", used=[], model="test", notes=[], refused=question == "无依据问题")
 
         with patch.object(evaluation.retriever, "search", side_effect=search), \
                 patch.object(evaluation, "answer_from_chunks", side_effect=answer), \
@@ -232,3 +233,43 @@ class EvaluationJobTests(TestCase):
             self.assertEqual(backfill_quality_scores(db, batch_size=1), 1)
             self.assertEqual(db.get(Chunk, "a").quality_score, 0)
             self.assertGreater(db.get(Chunk, "b").quality_score, 0)
+
+    def test_retrieval_only_has_no_generation_and_distinguishes_missing_from_zero(self):
+        run = self.client.post(f"{PREFIX}/runs", json={
+            "set_id": "gold", "config_snapshot": {"evaluation_mode": "retrieval"},
+        }).json()
+        with patch.object(evaluation, "understand") as plan, patch.object(evaluation, "llm_available") as available, \
+                patch.object(evaluation, "answer_from_chunks") as answer, patch.object(evaluation, "_judge") as judge, \
+                patch.object(evaluation.retriever, "search", return_value=SimpleNamespace(
+                    chunks=[], routes=[], rerank_applied=False)):
+            jobs._execute(jobs._claim_next(), Event())
+            for mock in (plan, available, answer, judge):
+                mock.assert_not_called()
+        status = self.status(run["id"])
+        self.assertEqual(status["status"], "completed")
+        self.assertEqual(status["recall_at_5"], 0.0)
+        self.assertEqual(status["metric_stats"]["recall_at_5"], {"count": 1, "coverage": 0.5})
+        self.assertIsNone(status["groundedness"])
+        self.assertIsNone(status["refusal_accuracy"])
+        self.assertEqual(status["metric_stats"]["groundedness"]["count"], 0)
+
+    def test_end_to_end_reuses_query_and_context_with_partial_scoring(self):
+        from app.schemas.retrieval import RetrievedChunk
+        from app.services.query_understanding import QueryPlan
+        chunk = RetrievedChunk(chunk_id="c", document_id="doc-a", document_title="制度", kb_id="kb-a",
+                               content="请参阅下文。", score=1, section_context="最长三天。")
+        run_id = self.submit()["id"]
+        with patch.object(evaluation, "understand", return_value=QueryPlan("原文", "改写", filters={"version": "2"})), \
+                patch.object(evaluation.retriever, "search", return_value=SimpleNamespace(
+                    chunks=[chunk], routes=[], rerank_applied=False)) as search, \
+                patch.object(evaluation, "llm_available", return_value=True), \
+                patch("app.services.chat.llm_available", return_value=False), \
+                patch.object(evaluation, "_judge", side_effect=[{"faithfulness": 0}, None]) as judge:
+            jobs._execute(jobs._claim_next(), Event())
+        self.assertEqual(search.call_args.args[1].query, "改写")
+        self.assertEqual(search.call_args.args[1].filters, {"version": "2"})
+        self.assertIn("最长三天", judge.call_args.args[2])
+        status = self.status(run_id)
+        self.assertEqual(status["groundedness"], 0)
+        self.assertEqual(status["metric_stats"]["groundedness"], {"count": 1, "coverage": 0.5})
+        self.assertIsNone(status["answer_relevancy"])

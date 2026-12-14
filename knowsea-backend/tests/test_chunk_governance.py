@@ -279,6 +279,10 @@ class SplitScoringTests(ChunkingFixture):
         with self.sessions() as db:
             document = db.get(Document, "doc")
             job = IngestJob(id="job-split", document_id="doc", stage="chunking", status="running")
+            from app.db.leases import deadline
+            job.execution_id, job.lease_expires_at = "split", deadline()
+            db.add(job)
+            db.commit()
             run = ImportRun(db, document, job, time.perf_counter())
             run.split({"parsed": parsed})
             created = db.scalars(select(Chunk).where(Chunk.ingest_revision == run.revision)).all()

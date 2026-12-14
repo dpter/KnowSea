@@ -121,16 +121,20 @@ def list_kb(
     keyword: Optional[str] = None,
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
+    active_only: bool = False,
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
     stmt = select(KnowledgeBase)
+    if active_only:
+        stmt = stmt.where(KnowledgeBase.status == "active")
     if keyword:
         stmt = stmt.where(KnowledgeBase.name.contains(keyword))
     if not scope.is_admin and scope.kb_ids is not None:
         stmt = stmt.where(KnowledgeBase.id.in_(scope.kb_ids or [""]))
     total = _count(db, stmt)
-    items = db.scalars(stmt.offset((page - 1) * size).limit(size)).all()
+    items = db.scalars(stmt.order_by(KnowledgeBase.created_at.desc(), KnowledgeBase.id)
+                       .offset((page - 1) * size).limit(size)).all()
     return Page(items=[KnowledgeBaseOut.model_validate(i) for i in items],
                 total=total, page=page, size=size)
 

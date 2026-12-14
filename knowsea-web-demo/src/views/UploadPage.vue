@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { iconMap } from '@/data/menu'
 import { col } from '@/data/pages/shared'
 import { documentApi, knowledgeApi } from '@/api'
 import { imgUrl } from '@/api/urls'
-import type { Chunk, DocumentItem, IngestJob, KnowledgeBase, UploadCapabilities } from '@/api/types'
+import type { Chunk, DocumentItem, IngestJob, UploadCapabilities } from '@/api/types'
 
 interface QueueItem {
   id: number
@@ -18,7 +19,6 @@ interface QueueItem {
   error?: string
 }
 
-const kbOptions = ref<KnowledgeBase[]>([])
 const kb = ref('')
 
 const tags = ref<string[]>(['设备', '操作规范'])
@@ -90,7 +90,6 @@ const recentColumns = [
   col('time', '上传时间', { width: 160 }),
 ]
 
-const kbName = (id: string) => kbOptions.value.find(k => k.id === id)?.name || id
 
 function formatTime(value?: string | null): string {
   if (!value) return '—'
@@ -115,16 +114,6 @@ function scopeToLevel(value: string): string {
   if (value === '全公司可见') return '公开'
   if (value === '仅管理员') return '机密'
   return '内部'
-}
-
-async function loadKnowledgeBases() {
-  try {
-    const res = await knowledgeApi.listKb({ size: 100 })
-    kbOptions.value = res.items.filter(k => k.status === 'active')
-    if (!kb.value && kbOptions.value.length) kb.value = kbOptions.value[0].id
-  } catch (e: any) {
-    ElMessage.warning(`无法加载知识库：${e?.message || '请确认后端已启动'}`)
-  }
 }
 
 function formatBytes(bytes?: number | null): string {
@@ -383,7 +372,6 @@ watch(kb, () => {
 watch(taskVisible, visible => { if (!visible) stopTaskView() })
 
 onMounted(() => {
-  void loadKnowledgeBases()
   documentApi.capabilities().then(value => { capabilities.value = value }).catch(() => {})
 })
 onBeforeUnmount(() => {
@@ -414,9 +402,7 @@ onBeforeUnmount(() => {
         </el-upload>
         <el-form label-position="top" class="upload-form">
           <el-form-item label="目标知识库">
-            <el-select v-model="kb" style="width:100%" placeholder="请选择知识库">
-              <el-option v-for="k in kbOptions" :key="k.id" :label="k.name" :value="k.id" />
-            </el-select>
+            <KnowledgeSelect v-model="kb" style="width:100%" placeholder="请选择知识库" active-only select-first />
           </el-form-item>
           <el-form-item label="默认标签">
             <el-select v-model="tags" multiple allow-create filterable default-first-option style="width:100%">

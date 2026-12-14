@@ -1,12 +1,12 @@
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 import { flatRoutes, homePath } from '@/data/menu'
 import { auth } from '@/stores/auth'
-import AppLayout from '@/components/AppLayout.vue'
 
 // 路由级代码分割：视图按需加载，避免所有页面打进入口 chunk 拖慢首屏
 const DemoPage = () => import('@/views/DemoPage.vue')
 
 const viewComponents: Record<string, () => Promise<any>> = {
+  chatHistory: () => import('@/views/ChatHistoryPage.vue'),
   chat: () => import('@/views/ChatPage.vue'),
   upload: () => import('@/views/UploadPage.vue'),
   retrieval: () => import('@/views/RetrievalConfigPage.vue'),
@@ -47,7 +47,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/login', name: 'login', component: () => import('@/views/Login.vue') },
   {
     path: '/',
-    component: AppLayout,
+    component: () => import('@/components/AppLayout.vue'),
     children,
   },
   { path: '/:pathMatch(.*)*', redirect: homePath },

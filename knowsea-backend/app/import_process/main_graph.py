@@ -8,13 +8,14 @@ from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.clients.minio_client import upload_bytes_to_minio, upload_file_to_minio
 from app.core.config import settings
 from app.core.errors import ConflictError
 from app.core.utils import new_id
+from app.db.leases import renew
 from app.db.models import Chunk, Document, IngestJob
 from app.db.publication import retire_connector_versions
 from app.import_process.context import build_context_notes
@@ -49,7 +50,9 @@ class ImportRun:
     def __init__(self, db: Session, document: Document, job: IngestJob, started: float):
         self.db, self.document, self.job = db, document, job
         # Each attempt gets fresh IDs, so an old or failed run cannot overwrite a published index.
-        self.revision = new_id("rev", 32)
+        self.revision = job.execution_id
+        if not self.revision:
+            raise ValueError("入库任务尚未领取")
         self.started = started
         self.store = get_vector_store()
         self.vector_batches: list[list[dict]] = []
@@ -70,6 +73,7 @@ class ImportRun:
         self.log(f"开始：{detail or name}")
 
     def log(self, message: str, level: LogLevel = "INFO") -> None:
+        renew(self.db, IngestJob, self.job.id, self.revision)
         append_run_log(self.job, self.started, message, level)
         self.db.commit()
         emit_run_log(self.job, message, level)
@@ -294,8 +298,10 @@ class ImportRun:
         self.stage("publishing", "确认切片和索引完整后，发布当前文档版本")
         if not state["chunk_count"] or state["indexed"] != state["chunk_count"]:
             raise WorkflowError("INDEX_INCOMPLETE", "索引不完整，无法发布")
+        renew(self.db, IngestJob, self.job.id, self.revision)
+        # 只淘汰上个已发布版本；其他批次的暂存切片由对应的回收器处理。
         old_filter = (Chunk.document_id == self.document.id,
-                      or_(Chunk.ingest_revision.is_(None), Chunk.ingest_revision != self.revision))
+                      Chunk.ingest_revision == self.document.active_revision)
         old_ids = list(self.db.scalars(select(Chunk.id).where(*old_filter)))
         uses_milvus = settings.vector_store == "milvus"
         updated = self.db.execute(update(Chunk).where(Chunk.document_id == self.document.id,
@@ -317,6 +323,7 @@ class ImportRun:
         message = f"已发布 {state['chunk_count']} 个切片，可在知识库中检索"
         self.record_stage("ready", message)
         self.job.status = "success"
+        self.job.lease_expires_at = None
         self.job.duration_ms = int(self.job.stage_history[-1]["elapsed_ms"])
         append_run_log(self.job, self.started, message)
         self.db.commit()

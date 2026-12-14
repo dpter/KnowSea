@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import Any
@@ -25,8 +26,9 @@ from app.core.auth import AccessScope
 from app.core.logging_utils import safe_str
 from app.db.models import EvaluationCase
 from app.lm.llm import LLMError, complete_json, llm_available
-from app.schemas.retrieval import SearchRequest
-from app.services.chat import answer_from_chunks
+from app.schemas.retrieval import SearchRequest, SearchResponse
+from app.services.chat import answer_from_chunks, plan_refusal
+from app.services.query_understanding import QueryPlan, understand
 from app.services import retrieval_config
 from app.services.retrieval import retriever
 
@@ -74,15 +76,16 @@ def _judge(question: str, answer: str, context: str, expected: str) -> dict[str,
     for key in ("faithfulness", "answer_relevancy", "context_precision", "context_recall"):
         value = result.get(key)
         try:
-            scores[key] = max(0.0, min(1.0, float(value)))
+            number = float(value)
+            scores[key] = max(0.0, min(1.0, number)) if math.isfinite(number) else None
         except (TypeError, ValueError):
             scores[key] = None
     scores["reason"] = str(result.get("reason") or "")[:200]
     return scores
 
 
-def _mean(values: list[float]) -> float:
-    return round(sum(values) / len(values), 4) if values else 0.0
+def _mean(values: list[float]) -> float | None:
+    return round(sum(values) / len(values), 4) if values else None
 
 
 def evaluate_cases(
@@ -97,7 +100,9 @@ def evaluate_cases(
     started = time.perf_counter()
     # 裁判可用性只探测一次：llm_available 会解析模型调用链，
     # 放在循环里等于每个用例都白付一遍路由查询和密钥派生
-    judge_ready = llm_available("judge")
+    mode = config_snapshot.get("evaluation_mode", "end_to_end")
+    with_answer = mode == "end_to_end"
+    judge_ready = with_answer and llm_available("judge")
 
     # 旧任务可能只存了档位；新任务已在入队时冻结全部参数，不回读当前配置。
     effective = retrieval_config.merge_config(config_snapshot.get("depth"), config_snapshot)
@@ -113,12 +118,16 @@ def evaluate_cases(
     details: list[dict[str, Any]] = []
 
     for index_done, case in enumerate(cases, start=1):
-        expected = {str(x) for x in (case.expected_docs or [])}
-        request = retrieval_config.apply_to_search(
-            effective, SearchRequest(query=case.question, knowledge_base_ids=kb_ids))
-        # 生成、裁判可能耗时很长，进入远程模型调用前归还检索使用的连接。
-        with session_factory() as db:
-            result = retriever.search(db, request, access=access)
+        expected = {str(x).strip() for x in (case.expected_docs or []) if x and str(x).strip()}
+        plan = understand(case.question, []) if with_answer else QueryPlan(case.question, case.question)
+        generation = plan_refusal(plan)
+        if generation:
+            result = SearchResponse(query=plan.rewritten, mode="hybrid", total=0, chunks=[], took_ms=0)
+        else:
+            request = retrieval_config.apply_to_search(effective, SearchRequest(
+                query=plan.rewritten, knowledge_base_ids=kb_ids, filters=plan.filters))
+            with session_factory() as db:
+                result = retriever.search(db, request, access=access)
         chunks = result.chunks
 
         # 检索指标按期望文档去重后计算，同一个文档的多个切片不能重复加分
@@ -136,13 +145,11 @@ def evaluate_cases(
             hit_flags.append(1.0 if matched_docs else 0.0)
             recall_hits.append(len(matched_docs) / len(expected))
             reciprocal_ranks.append(1.0 / min(ranks) if ranks else 0.0)
-        generation = answer_from_chunks(case.question, chunks)
-        context = "\n\n".join(
-            f"[{i}] 《{c.document_title}》\n{c.content}" for i, c in enumerate(generation.used, start=1)
-        )
-
-        scores = _judge(case.question, generation.answer, context,
-                        case.expected_answer or "") if judge_ready else None
+        if with_answer and not generation:
+            generation = answer_from_chunks(case.question, chunks)
+        scores = None
+        if judge_ready and generation:
+            scores = _judge(case.question, generation.answer, generation.context, case.expected_answer or "")
         if scores:
             for key in judge_scores:
                 if scores.get(key) is not None:
@@ -150,7 +157,8 @@ def evaluate_cases(
 
         # 边界题：应当拒答；普通题：不应拒答
         expect_refuse = bool(case.should_refuse)
-        refusal_flags.append(1.0 if generation.refused == expect_refuse else 0.0)
+        if generation:
+            refusal_flags.append(float(generation.refused == expect_refuse))
 
         details.append({
             "case_id": case.id,
@@ -163,25 +171,26 @@ def evaluate_cases(
             "rank": min(matched_docs.values()) if matched_docs else None,
             "routes": [r.name for r in result.routes],
             "rerank_applied": result.rerank_applied,
-            "answer": generation.answer[:500],
-            "refused": generation.refused,
+            "query": plan.rewritten, "filters": plan.filters, "query_degraded": plan.degraded,
+            "model": generation.model if generation else None,
+            "notes": generation.notes if generation else [],
+            "answer": generation.answer[:500] if generation else None,
+            "refused": generation.refused if generation else None,
             "should_refuse": expect_refuse,
             "scores": scores,
         })
         on_progress(index_done)
 
     duration_ms = int((time.perf_counter() - started) * 1000)
+    samples = {
+        "recall_at_5": recall_hits, "mrr": reciprocal_ranks, "hit_rate": hit_flags,
+        "refusal_accuracy": refusal_flags, "groundedness": judge_scores.pop("faithfulness"), **judge_scores,
+    }
+    stats = {key: {"count": len(values), "coverage": round(len(values) / len(cases), 4) if cases else 0}
+             for key, values in samples.items()}
     return dict(
-        config_snapshot={**config_snapshot, "effective": effective},
-        recall_at_5=_mean(recall_hits),
-        mrr=_mean(reciprocal_ranks),
-        hit_rate=_mean(hit_flags),
-        groundedness=_mean(judge_scores["faithfulness"]),
-        answer_relevancy=_mean(judge_scores["answer_relevancy"]),
-        context_precision=_mean(judge_scores["context_precision"]),
-        context_recall=_mean(judge_scores["context_recall"]),
-        refusal_accuracy=_mean(refusal_flags),
-        case_count=len(cases),
-        duration_ms=duration_ms,
-        details=details,
+        config_snapshot={**config_snapshot, "evaluation_mode": mode, "effective": effective,
+                         "judge_available": judge_ready, "metric_stats": stats},
+        **{key: _mean(values) for key, values in samples.items()},
+        case_count=len(cases), duration_ms=duration_ms, details=details,
     )

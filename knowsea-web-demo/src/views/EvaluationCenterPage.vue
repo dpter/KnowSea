@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
+import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import EChart from '@/components/EChart.vue'
-import { evaluationApi, knowledgeApi } from '@/api'
+import { evaluationApi } from '@/api'
 import { evaluationStatusText, isPendingEvaluation, useEvaluationRuns } from '@/composables/useEvaluationRuns'
 import { auth } from '@/stores/auth'
-import type { EvalCase, EvalCaseDetail, EvalRunDetail, EvalRunItem, EvalSetDetail, KnowledgeBase } from '@/api/types'
+import type { EvalCase, EvalCaseDetail, EvalRunDetail, EvalRunItem, EvalSetDetail } from '@/api/types'
 
+const EChart = defineAsyncComponent(() => import('@/components/EChart.vue'))
 const props = defineProps<{ mode: 'sets' | 'retrieval' | 'generation' | 'reports' }>()
 
 const TITLES: Record<string, [string, string]> = {
@@ -19,7 +20,6 @@ const TITLES: Record<string, [string, string]> = {
 const loading = ref(false)
 const running = ref(false)
 const sets = ref<EvalSetDetail[]>([])
-const kbs = ref<KnowledgeBase[]>([])
 const { runs, refresh: loadRuns, track, pollingError } = useEvaluationRuns()
 const isAdmin = auth.isAdmin
 const cases = ref<EvalCase[]>([])
@@ -31,27 +31,35 @@ const detailVisible = ref(false)
 const caseDialog = reactive({ visible: false, question: '', expected_answer: '', expected_docs: '', should_refuse: false })
 const setDialog = reactive({ visible: false, name: '', kb_ids: [] as string[] })
 
-const kbName = (id: string) => kbs.value.find(k => k.id === id)?.name || id
 const pct = (v: number | null | undefined) => v === null || v === undefined ? '—' : (Number(v) * 100).toFixed(1) + '%'
 const setOf = (id: string) => sets.value.find(s => s.id === id)
 const current = computed(() => setOf(selectedSet.value))
-const currentRuns = computed(() => runs.value.filter(r => r.set_id === selectedSet.value))
+const evaluationMode = computed(() => props.mode === 'retrieval' ? 'retrieval' : 'end_to_end')
+const modeLabel = (run: EvalRunItem) => ({ retrieval: '纯检索', end_to_end: '端到端' }[String(run.config_snapshot.evaluation_mode)] || '历史评测')
+const currentRuns = computed(() => runs.value.filter(r =>
+  (r.set_id === selectedSet.value || (props.mode === 'reports' && !selectedSet.value)) &&
+  (props.mode === 'sets' || props.mode === 'reports' || r.config_snapshot.evaluation_mode === evaluationMode.value)))
+function sample(run: EvalRunItem, key: string) {
+  const stats = run.metric_stats?.[key === 'faithfulness' ? 'groundedness' : key]
+  return stats ? `有效 ${stats.count}/${run.case_count} · 覆盖 ${pct(stats.coverage)}` : '未记录覆盖率'
+}
 const latestRun = computed(() => currentRuns.value[0])
 const latest = computed(() => currentRuns.value.find(r => r.status === 'completed') || null)
 const hasPendingRun = computed(() => currentRuns.value.some(isPendingEvaluation))
 const latestDetails = computed(() => detail.value && detail.value.id === latest.value?.id ? detail.value.details : [])
 
 const trend = computed<any>(() => {
-  const history = runs.value.filter(r => r.status === 'completed').slice(0, 20).reverse()
+  const history = currentRuns.value.filter(r => r.status === 'completed' && r.config_snapshot.evaluation_mode).slice(0, 20).reverse()
   const labels = history.map((r, i) => `${setOf(r.set_id)?.name || r.set_id} #${i + 1}`)
   return {
-    tooltip: { trigger: 'axis' }, legend: { data: ['Recall@5', '答案忠实度'], bottom: 0 },
+    tooltip: { trigger: 'axis' }, legend: { data: ['纯检索 Recall@5', '端到端 Recall@5', '答案忠实度'], bottom: 0 },
     grid: { left: 48, right: 16, top: 24, bottom: 48 },
     xAxis: { type: 'category', data: labels },
     yAxis: { type: 'value', max: 1, axisLabel: { formatter: (v: number) => `${Math.round(v * 100)}%` } },
     series: [
-      { name: 'Recall@5', type: 'line', smooth: true, data: history.map(r => r.recall_at_5) },
-      { name: '答案忠实度', type: 'line', smooth: true, data: history.map(r => r.groundedness) },
+      ...['纯检索', '端到端'].map(label => ({ name: `${label} Recall@5`, type: 'line', connectNulls: true,
+        data: history.map(r => modeLabel(r) === label ? r.recall_at_5 : null) })),
+      { name: '答案忠实度', type: 'line', smooth: true, data: history.map(r => modeLabel(r) === '端到端' ? r.groundedness : null) },
     ],
   }
 })
@@ -60,10 +68,9 @@ async function load() {
   if (!isAdmin.value) return
   loading.value = true
   try {
-    const [s, k] = await Promise.all([evaluationApi.listSets(), knowledgeApi.listKb({ size: 100 }), loadRuns()])
+    const s = await evaluationApi.listSets()
     sets.value = s
-    kbs.value = k.items
-    if (!setOf(selectedSet.value)) selectedSet.value = s[0]?.id || ''
+    if (props.mode !== 'reports' && !setOf(selectedSet.value)) selectedSet.value = s[0]?.id || ''
   } catch (e: any) {
     ElMessage.error(`加载评测数据失败：${e?.message || '未知错误'}`)
   } finally {
@@ -73,12 +80,24 @@ async function load() {
 
 async function loadCases() {
   if (!selectedSet.value) { cases.value = []; return }
-  try { cases.value = await evaluationApi.listCases(selectedSet.value) } catch (e: any) {
+  const id = selectedSet.value
+  cases.value = []
+  try {
+    const next = await evaluationApi.listCases(id)
+    if (id === selectedSet.value) cases.value = next
+  } catch (e: any) {
+    if (id !== selectedSet.value) return
     ElMessage.error(`加载评测题目失败：${e?.message || '未知错误'}`)
   }
 }
 
-watch(selectedSet, loadCases)
+watch([selectedSet, () => props.mode], () => {
+  if (props.mode === 'sets') void loadCases()
+  if (isAdmin.value) {
+    const filter = props.mode === 'reports' && !selectedSet.value ? undefined : selectedSet.value
+    void loadRuns(filter).catch(() => ElMessage.warning('评测记录加载失败'))
+  }
+}, { immediate: true })
 
 // 检索 / 生成页的逐条结果来自最近一次评测的明细，选中评测集或评测完成后自动加载
 watch(() => latest.value?.id, async (runId, _previous, onCleanup) => {
@@ -97,7 +116,7 @@ async function runEval() {
   if (!current.value.case_count) { ElMessage.warning('该评测集还没有题目，请先添加'); return }
   running.value = true
   try {
-    const run = await evaluationApi.run(current.value.id, { depth: depth.value })
+    const run = await evaluationApi.run(current.value.id, { depth: depth.value, evaluation_mode: evaluationMode.value })
     track(run)
     ElMessage.success('评测已排队，可以离开此页')
   } catch (e: any) {
@@ -190,13 +209,14 @@ onMounted(load)
       <div><h1>{{ TITLES[props.mode][0] }}</h1><p>{{ TITLES[props.mode][1] }}</p></div>
       <div class="header-actions">
         <el-select v-model="selectedSet" placeholder="选择评测集" style="width: 240px">
+          <el-option v-if="props.mode === 'reports'" value="" label="全部评测集（含已删除）" />
           <el-option v-for="s in sets" :key="s.id" :label="`${s.name}（${s.case_count} 题）`" :value="s.id" />
         </el-select>
         <template v-if="props.mode !== 'reports'">
           <el-select v-model="depth" style="width: 110px">
             <el-option label="快速档" value="fast" /><el-option label="标准档" value="standard" /><el-option label="深度档" value="deep" />
           </el-select>
-          <el-button type="primary" :loading="running" :disabled="!current || hasPendingRun" @click="runEval">运行评测</el-button>
+          <el-button type="primary" :loading="running" :disabled="!current || hasPendingRun" @click="runEval">{{ evaluationMode === 'retrieval' ? '运行纯检索评测' : '运行端到端评测' }}</el-button>
         </template>
       </div>
     </div>
@@ -215,7 +235,7 @@ onMounted(load)
         <el-table :data="sets" size="small" border highlight-current-row @current-change="(r: any) => r && (selectedSet = r.id)">
           <el-table-column label="名称" min-width="180"><template #default="{ row }"><a class="link">{{ row.name }}</a></template></el-table-column>
           <el-table-column label="覆盖知识库" min-width="160">
-            <template #default="{ row }">{{ row.kb_ids.map(kbName).join('、') || '全部可见知识库' }}</template>
+            <template #default="{ row }">{{ (row.kb_names || row.kb_ids).join('、') || '全部可见知识库' }}</template>
           </el-table-column>
           <el-table-column label="题目数" width="80"><template #default="{ row }">{{ row.case_count }}</template></el-table-column>
           <el-table-column label="应拒答" width="80"><template #default="{ row }">{{ row.refuse_count }}</template></el-table-column>
@@ -234,7 +254,7 @@ onMounted(load)
           </div>
         </template>
         <el-table :data="cases" size="small" border>
-          <el-table-column label="问题" min-width="240" />
+          <el-table-column prop="question" label="问题" min-width="240" />
           <el-table-column label="期望答案" min-width="220" show-overflow-tooltip>
             <template #default="{ row }">{{ row.expected_answer || '—' }}</template>
           </el-table-column>
@@ -267,7 +287,7 @@ onMounted(load)
         <el-form label-width="96px" label-position="left">
           <el-form-item label="名称"><el-input v-model="setDialog.name" /></el-form-item>
           <el-form-item label="覆盖知识库">
-            <el-select v-model="setDialog.kb_ids" multiple style="width: 100%"><el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" /></el-select>
+            <KnowledgeSelect v-model="setDialog.kb_ids" multiple style="width: 100%" />
           </el-form-item>
         </el-form>
         <template #footer>
@@ -279,10 +299,10 @@ onMounted(load)
 
     <template v-else-if="props.mode === 'retrieval'">
       <div class="stat-grid" v-if="latest">
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">Recall@5</div><div class="stat-value">{{ pct(latest.recall_at_5) }}</div></div></div>
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">MRR（正确来源平均排位）</div><div class="stat-value">{{ pct(latest.mrr) }}</div></div></div>
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">命中率</div><div class="stat-value">{{ pct(latest.hit_rate) }}</div></div></div>
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">上下文精确率</div><div class="stat-value">{{ pct(latest.context_precision) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">Recall@5</div><div class="stat-value">{{ pct(latest.recall_at_5) }}</div><small>{{ sample(latest, 'recall_at_5') }}</small></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">MRR（平均倒数排名）</div><div class="stat-value">{{ pct(latest.mrr) }}</div><small>{{ sample(latest, 'mrr') }}</small></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">命中率</div><div class="stat-value">{{ pct(latest.hit_rate) }}</div><small>{{ sample(latest, 'hit_rate') }}</small></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">标注覆盖率</div><div class="stat-value">{{ pct(latest.metric_stats?.recall_at_5?.coverage) }}</div></div></div>
       </div>
       <el-alert v-else-if="!loading" class="section-alert" type="info" :closable="false" title="该评测集还没有评测记录，点击右上角「运行评测」开始" />
       <el-card class="section-card" shadow="never">
@@ -291,7 +311,7 @@ onMounted(load)
             <el-button v-if="latest" size="small" @click="openDetail(latest)">查看完整明细</el-button></div>
         </template>
         <el-table :data="latestDetails" size="small" border v-loading="running">
-          <el-table-column label="问题" min-width="220" />
+          <el-table-column prop="question" label="问题" min-width="220" />
           <el-table-column label="期望来源数" width="100"><template #default="{ row }">{{ row.expected_docs.length || '—' }}</template></el-table-column>
           <el-table-column label="实际 Top-1" min-width="160" show-overflow-tooltip>
             <template #default="{ row }">{{ row.hits?.[0]?.document_title || '—' }}</template>
@@ -305,16 +325,16 @@ onMounted(load)
 
     <template v-else-if="props.mode === 'generation'">
       <div class="stat-grid" v-if="latest">
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">答案忠实度</div><div class="stat-value">{{ pct(latest.groundedness) }}</div></div></div>
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">答案相关性</div><div class="stat-value">{{ pct(latest.answer_relevancy) }}</div></div></div>
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">上下文召回</div><div class="stat-value">{{ pct(latest.context_recall) }}</div></div></div>
-        <div class="stat-item"><div class="stat-body"><div class="stat-label">拒答准确率</div><div class="stat-value">{{ pct(latest.refusal_accuracy) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">答案忠实度</div><div class="stat-value">{{ pct(latest.groundedness) }}</div><small>{{ sample(latest, 'groundedness') }}</small></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">答案相关性</div><div class="stat-value">{{ pct(latest.answer_relevancy) }}</div><small>{{ sample(latest, 'answer_relevancy') }}</small></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">上下文召回</div><div class="stat-value">{{ pct(latest.context_recall) }}</div><small>{{ sample(latest, 'context_recall') }}</small></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">拒答准确率</div><div class="stat-value">{{ pct(latest.refusal_accuracy) }}</div><small>{{ sample(latest, 'refusal_accuracy') }}</small></div></div>
       </div>
       <el-alert v-else-if="!loading" class="section-alert" type="info" :closable="false" title="该评测集还没有评测记录，点击右上角「运行评测」开始" />
       <el-card class="section-card" shadow="never">
         <template #header><span class="section-title">逐条评分<span class="section-desc">评分为空表示评测裁判不可用</span></span></template>
         <el-table :data="latestDetails" size="small" border v-loading="running">
-          <el-table-column label="问题" min-width="200" show-overflow-tooltip />
+          <el-table-column prop="question" label="问题" min-width="200" show-overflow-tooltip />
           <el-table-column label="忠实度" width="90"><template #default="{ row }">{{ pct(row.scores?.faithfulness as number) }}</template></el-table-column>
           <el-table-column label="相关性" width="90"><template #default="{ row }">{{ pct(row.scores?.answer_relevancy as number) }}</template></el-table-column>
           <el-table-column label="拒答" width="90">
@@ -336,10 +356,11 @@ onMounted(load)
       </el-card>
       <el-card class="section-card" shadow="never">
         <template #header><span class="section-title">历次评测</span></template>
-        <el-table :data="runs" size="small" border>
+        <el-table :data="currentRuns" size="small" border>
           <el-table-column label="状态" min-width="145">
             <template #default="{ row }"><span :title="row.error_message || ''">{{ evaluationStatusText(row) }}</span></template>
           </el-table-column>
+          <el-table-column label="模式" width="105"><template #default="{ row }">{{ modeLabel(row) }}</template></el-table-column>
           <el-table-column label="评测集" min-width="160"><template #default="{ row }">{{ setOf(row.set_id)?.name || row.set_id }}</template></el-table-column>
           <el-table-column label="检索档位" width="100">
             <template #default="{ row }">{{ { fast: '快速', standard: '标准', deep: '深度' }[row.config_snapshot?.effective?.depth as string] || '—' }}</template>
@@ -360,15 +381,16 @@ onMounted(load)
 
     <el-dialog v-model="detailVisible" title="评测明细" width="820px">
       <div v-if="detail" class="metrics">
-        <span v-for="(v, k) in detail.metrics" :key="k" class="metric">{{ k }}：{{ pct(v) }}</span>
+        <span v-for="(v, k) in detail.metrics" :key="k" class="metric">{{ k }}：{{ pct(v) }} · {{ sample(detail, String(k)) }}</span>
       </div>
       <el-table :data="detail?.details || []" size="small" border max-height="440">
-        <el-table-column label="问题" min-width="200" />
-        <el-table-column label="系统答案" min-width="240" show-overflow-tooltip>
-          <template #default="{ row }"><span :class="{ refused: row.refused }">{{ row.answer }}</span></template>
+        <el-table-column prop="question" label="问题" min-width="200" />
+        <el-table-column label="实际查询" prop="query" min-width="160" show-overflow-tooltip />
+        <el-table-column v-if="detail?.config_snapshot.evaluation_mode !== 'retrieval'" label="系统答案" min-width="240" show-overflow-tooltip>
+          <template #default="{ row }"><span :class="{ refused: row.refused }">{{ row.answer }}</span><div>{{ row.model }} · {{ row.notes?.join('；') }}</div></template>
         </el-table-column>
         <el-table-column label="判定" width="110"><template #default="{ row }"><el-tag size="small" :type="retrievalResult(row).type">{{ retrievalResult(row).text }}</el-tag></template></el-table-column>
-        <el-table-column label="评语" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ row.scores?.reason || '—' }}</template></el-table-column>
+        <el-table-column v-if="detail?.config_snapshot.evaluation_mode !== 'retrieval'" label="评语" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ row.scores?.reason || '—' }}</template></el-table-column>
       </el-table>
     </el-dialog>
   </div>

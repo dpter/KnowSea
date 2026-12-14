@@ -150,6 +150,8 @@ class IngestJob(TimestampMixin, Base):
     """处理任务：记录当前执行阶段及本次运行路径。"""
 
     __tablename__ = "ingest_jobs"
+    execution_id: Mapped[Optional[str]] = mapped_column(String(64), comment="本次执行批次；入库时兼作切片版本")
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="执行租约到期时间 UTC")
     __table_args__ = {**TABLE_OPTIONS, "comment": "处理任务表：记录入库管线各阶段状态、耗时与失败原因"}
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="任务ID")
@@ -324,6 +326,8 @@ class SyncRun(TimestampMixin, Base):
     """一次同步的执行记录。"""
 
     __tablename__ = "sync_runs"
+    execution_id: Mapped[Optional[str]] = mapped_column(String(64), comment="本次执行批次；入库时兼作切片版本")
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="执行租约到期时间 UTC")
     __table_args__ = {**TABLE_OPTIONS, "comment": "同步记录表：每次同步扫描到的文件及处理结果"}
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="同步ID")

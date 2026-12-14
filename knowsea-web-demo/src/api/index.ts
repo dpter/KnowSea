@@ -2,15 +2,15 @@
 
 import { del, get, patch, post, postForm, put, request } from './client'
 import type {
-  ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
+  SessionSummary, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
   IngestJob, InstanceTestResult, KnowledgeBase, ModelChange, ModelInstance, ModelProvider, ModelRoute,
   Page, RecentUpload, RetrievalConfigItem, RetrievalDepth, SearchResult, UploadCapabilities,
 } from './types'
 
 export const knowledgeApi = {
-  listKb: (params?: { keyword?: string; page?: number; size?: number }) =>
-    get<Page<KnowledgeBase>>('/knowledge-bases', params),
+  listKb: (params?: { keyword?: string; page?: number; size?: number; active_only?: 'true' }, signal?: AbortSignal) =>
+    request<Page<KnowledgeBase>>('/knowledge-bases', { query: params, signal }),
 
   getKb: (id: string) => get<KnowledgeBase>(`/knowledge-bases/${id}`),
 
@@ -90,7 +90,8 @@ export const chatApi = {
     mode?: 'vector' | 'bm25' | 'hybrid'
   }) => post<ChatResult>('/chat/completions', body),
 
-  sessions: () => get<any[]>('/chat/sessions'),
+  sessionPage: (page: number, size: number, summary = false) =>
+    get<Page<SessionSummary>>('/chat/sessions/page', { page, size, summary: summary ? 'true' : undefined }),
 
   messages: (sessionId: string) => get<any[]>(`/chat/sessions/${sessionId}/messages`),
 

@@ -78,7 +78,7 @@ function handleLogin() {
           </el-form-item>
           <div class="login-options">
             <el-checkbox v-model="form.remember">记住账号</el-checkbox>
-            <el-link type="primary" :underline="false">忘记密码？</el-link>
+            <el-link type="primary" underline="never">忘记密码？</el-link>
           </div>
           <el-button type="primary" class="login-btn" :loading="loading" @click="handleLogin">
             登 录 <el-icon><component :is="ArrowRight" /></el-icon>

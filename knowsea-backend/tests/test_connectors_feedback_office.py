@@ -222,6 +222,7 @@ class ConfigFlowTests(Fixture):
         self.assertFalse(self.client.get(url).json()[0]["rerank_enabled"])
         self.enterContext(patch.object(evaluation_jobs, "SessionLocal", self.sessions))
         self.enterContext(patch("app.services.evaluation.llm_available", return_value=False))
+        self.enterContext(patch("app.services.query_understanding.llm_available", return_value=False))
         search = self.enterContext(patch("app.services.retrieval.retriever.search",
             return_value=SearchResponse(query="问题", mode="hybrid", total=0, chunks=[], took_ms=1)))
         self.client.put(url, json={"kb_id": "kb", "depth": "deep", "top_k": 7, "threshold": 0}).raise_for_status()

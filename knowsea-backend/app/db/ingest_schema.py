@@ -14,7 +14,9 @@ _ADDITIONS = {
         "resolution": "VARCHAR(1000)", "backflow_target": "VARCHAR(32)",
         "eval_case_id": "VARCHAR(64)", "handled_at": "DATETIME",
     },
-    "ingest_jobs": {"stage_history": "JSON", "run_logs": "JSON",
+    "sync_runs": {"execution_id": "VARCHAR(64)", "lease_expires_at": "DATETIME"},
+    "ingest_jobs": {"execution_id": "VARCHAR(64)", "lease_expires_at": "DATETIME",
+                    "stage_history": "JSON", "run_logs": "JSON",
                     "source_type": "VARCHAR(32) DEFAULT 'upload'"},
     "chunks": {
         "ingest_revision": "VARCHAR(64)", "block_order": "INTEGER",

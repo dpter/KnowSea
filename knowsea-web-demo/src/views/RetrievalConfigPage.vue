@@ -111,7 +111,7 @@ async function runEval() {
   if (!evalSet.value) { ElMessage.warning('没有可用的评测集'); return }
   running.value = true
   try {
-    const run = await evaluationApi.run(evalSet.value.id, { depth: draftDepth.value })
+    const run = await evaluationApi.run(evalSet.value.id, { depth: draftDepth.value, evaluation_mode: 'retrieval' })
     track(run)
     ElMessage.success('评测已排队，可以离开此页')
   } catch (e: any) {
@@ -221,7 +221,7 @@ onMounted(load)
           <div class="card-actions">
             <span class="muted" v-if="evalSet">当前评测集：{{ evalSet.name }}</span>
             <span v-else class="muted">请先在评测中心创建只关联当前知识库的评测集</span>
-            <el-button size="small" type="primary" :loading="running" :disabled="!evalSet || hasPendingRun" @click="runEval">用「{{ selectedOption?.label }}」档跑评测</el-button>
+            <el-button size="small" type="primary" :loading="running" :disabled="!evalSet || hasPendingRun" @click="runEval">用「{{ selectedOption?.label }}」档跑纯检索评测</el-button>
           </div>
         </div>
       </template>
@@ -230,6 +230,7 @@ onMounted(load)
         <el-table-column label="状态" min-width="145">
           <template #default="{ row }"><span :title="row.error_message || ''">{{ evaluationStatusText(row) }}</span></template>
         </el-table-column>
+        <el-table-column label="模式" width="100"><template #default="{ row }">{{ row.config_snapshot.evaluation_mode === 'retrieval' ? '纯检索' : row.config_snapshot.evaluation_mode === 'end_to_end' ? '端到端' : '历史评测' }}</template></el-table-column>
         <el-table-column label="时间" width="170">
           <template #default="{ row }">{{ String(row.created_at).replace('T', ' ').slice(0, 19) }}</template>
         </el-table-column>
@@ -250,6 +251,9 @@ onMounted(load)
         </el-table-column>
         <el-table-column label="拒答准确率" width="120">
           <template #default="{ row }">{{ metric(row.refusal_accuracy) }}</template>
+        </el-table-column>
+        <el-table-column label="有效来源标注 / 覆盖率" width="165">
+          <template #default="{ row }">{{ row.metric_stats?.recall_at_5 ? `${row.metric_stats.recall_at_5.count} / ${metric(row.metric_stats.recall_at_5.coverage)}` : '—' }}</template>
         </el-table-column>
         <el-table-column label="用例数" width="90">
           <template #default="{ row }">{{ row.case_count }}</template>

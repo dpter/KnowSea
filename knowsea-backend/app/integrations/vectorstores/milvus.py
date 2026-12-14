@@ -52,6 +52,8 @@ class MilvusVectorStore(VectorStore):
         self._client: Any = None
         # 集合是否具备稀疏向量字段；老集合首次访问时探测一次
         self._sparse_ready: bool | None = None
+        # 每次检索使用独立的 store；过滤补查时复用该次查询向量。
+        self._last_query: tuple[str, dict[str, Any]] | None = None
 
     def _connect(self) -> Any:
         if self._client is not None:
@@ -245,11 +247,13 @@ class MilvusVectorStore(VectorStore):
             logger.warning("Milvus 不可用：%s", type(exc).__name__)
             return {}
 
-        query_vector = generate_query_embedding(query)
+        cached = self._last_query
+        query_vector = cached[1] if cached and cached[0] == query else generate_query_embedding(query)
         if not query_vector or not query_vector.get("dense"):
             logger.info("查询向量不可用，Milvus 返回空结果")
             return {}
 
+        self._last_query = (query, query_vector)
         filt = ""
         if kb_ids:
             filt = f"kb_id in {json.dumps([str(k) for k in kb_ids])}"
@@ -266,7 +270,7 @@ class MilvusVectorStore(VectorStore):
             )
         except Exception as exc:
             logger.warning("Milvus 稠密检索失败：%s", safe_str(exc))
-            return {}
+            # 稠密通道失败时仍尝试独立的稀疏通道。
 
         sparse = query_vector.get("sparse") or {}
         sparse_ready = False

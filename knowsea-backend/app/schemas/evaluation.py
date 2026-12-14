@@ -28,6 +28,7 @@ class EvaluationSetOut(ORMModel):
 class EvaluationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    evaluation_mode: Literal["retrieval", "end_to_end"] = "end_to_end"
     depth: Literal["fast", "standard", "deep"] | None = None
     top_k: int | None = Field(default=None, ge=1, le=50)
     threshold: float | None = Field(default=None, ge=0, le=1)
@@ -60,16 +61,21 @@ class EvaluationRunOut(ORMModel):
     completed_cases: int | None = None
     error_message: str | None = None
 
+    metric_stats: dict[str, dict[str, int | float]] = Field(default_factory=dict)
+
     @model_validator(mode="after")
     def hide_unavailable_metrics(self):
-        if self.status == "completed":
+        completed = self.status == "completed"
+        if completed:
             if self.completed_cases is None:
                 self.completed_cases = self.case_count
+            self.metric_stats = self.config_snapshot.get("metric_stats", {})
         else:
             self.duration_ms = None
-            for field in (
-                "recall_at_5", "mrr", "groundedness", "hit_rate", "answer_relevancy",
-                "context_precision", "context_recall", "refusal_accuracy",
-            ):
+        for field in (
+            "recall_at_5", "mrr", "groundedness", "hit_rate", "answer_relevancy",
+            "context_precision", "context_recall", "refusal_accuracy",
+        ):
+            if not completed or self.metric_stats.get(field, {}).get("count") == 0:
                 setattr(self, field, None)
         return self

@@ -3,6 +3,7 @@
 它是 VectorStore 的默认实现，让项目在不装 Milvus/Qdrant 时也能跑通全链路。
 """
 
+import heapq
 import re
 
 from sqlalchemy import select
@@ -31,24 +32,28 @@ class KeywordVectorStore(VectorStore):
         query: str,
         top_k: int = 20,
         kb_ids: list[str] | None = None,
+        *,
+        eligible=None,
     ) -> list[ScoredChunk]:
         with Timer() as timer:
-            stmt = select(Chunk).join(Document).where(published_chunk())
+            stmt = select(Chunk.id, Chunk.search_text, Chunk.content).join(Document).where(published_chunk())
             if kb_ids:
                 stmt = stmt.where(Chunk.kb_id.in_(kb_ids))
-
+            if eligible is not None:
+                stmt = stmt.where(eligible)
             q_grams = _bigrams(query)
-            scored: list[ScoredChunk] = []
-            for chunk in db.scalars(stmt).all():
-                text = chunk.search_text or chunk.content
-                c_grams = _bigrams(text)
-                similarity = len(q_grams & c_grams) / max(1, len(q_grams))
-                keyword = sum(1 for g in q_grams if g in text.lower()) / max(1, len(q_grams))
-                score = 0.6 * similarity + 0.4 * keyword
-                if score <= 0:
-                    continue
-                scored.append(ScoredChunk(chunk_id=chunk.id, score=round(min(score, 0.999), 4)))
+            if not q_grams:
+                return []
 
-            scored.sort(key=lambda c: c.score, reverse=True)
+            def candidates():
+                for ident, search_text, content in db.execute(stmt.execution_options(yield_per=256)):
+                    text = (search_text or content).lower()
+                    similarity = len(q_grams & _bigrams(text)) / len(q_grams)
+                    keyword = sum(g in text for g in q_grams) / len(q_grams)
+                    score = 0.6 * similarity + 0.4 * keyword
+                    if score > 0:
+                        yield ScoredChunk(chunk_id=ident, score=round(min(score, 0.999), 4))
+
+            top = heapq.nsmallest(top_k, candidates(), key=lambda c: (-c.score, c.chunk_id))
         self.last_took_ms = timer.elapsed_ms
-        return scored[:top_k]
+        return top

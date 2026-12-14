@@ -42,7 +42,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         seed_users(db)
         seed_models(db)
     # 补算历史切片质量分、恢复上次被中断的入库任务；任何失败都不影响启动
-    from app.services.job_resume import startup_maintenance
+    from app.services.job_resume import recovery_loop, startup_maintenance
 
     maintenance = startup_maintenance()
     if any(maintenance.values()):
@@ -51,12 +51,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
     from app.services.evaluation_jobs import run_worker
 
-    stop_evaluation = threading.Event()
-    threading.Thread(target=run_worker, args=(stop_evaluation,), name="evaluation-worker", daemon=True).start()
+    stop_workers = threading.Event()
+    threading.Thread(target=recovery_loop, args=(stop_workers,), name="job-recovery", daemon=True).start()
+    threading.Thread(target=run_worker, args=(stop_workers,), name="evaluation-worker", daemon=True).start()
     try:
         yield
     finally:
-        stop_evaluation.set()
+        stop_workers.set()
 
 
 def _warmup_models() -> None:

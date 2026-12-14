@@ -1,21 +1,17 @@
-"""服务启动后的收尾：补算历史切片质量分、恢复被中断的入库任务。
-
-入库任务跑在进程内，服务重启（包括 --reload 触发的重启）会让执行中的任务直接消失，
-数据库里却永远停在"执行中"。这里在启动时把它们重新排队，从入口重新执行；
-每个任务仍由 process_document 抢占状态后才会真正运行，多实例同时启动也只会执行一次。
-"""
+"""启动及周期维护：回收已过期的入库任务；实际执行前仍需原子领取。"""
 from __future__ import annotations
 
 import logging
 import threading
 import time
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.logging_utils import bind_log_context, reset_log_context
 from app.db.base import SessionLocal
+from app.db.leases import now
 from app.db.models import Chunk, Document, IngestJob
 from app.import_process.run_log import append_run_log
 from app.services.chunk_quality import backfill_quality_scores
@@ -30,26 +26,38 @@ def collect_resumable_jobs(db: Session) -> list[tuple[str, str, list[str]]]:
     返回 (任务ID, 文档ID, 需要从向量库清理的残留切片ID)。commit 由本函数负责。
     """
     started = time.perf_counter()
+    expired = or_(IngestJob.lease_expires_at.is_(None), IngestJob.lease_expires_at <= now())
     rows = db.execute(
         select(IngestJob, Document).join(Document, IngestJob.document_id == Document.id)
-        .where(IngestJob.status.in_(("queued", "running")), Document.active_job_id == IngestJob.id)
+        .where(or_(IngestJob.status == "queued", (IngestJob.status == "running") & expired),
+               Document.active_job_id == IngestJob.id)
         .order_by(IngestJob.created_at)
     ).all()
     result: list[tuple[str, str, list[str]]] = []
     for job, document in rows:
         staged: list[str] = []
         if job.status == "running":
-            # 中断那次的切片带着当次版本号且未发布，连同可能已写入的向量一起清掉
+            revision = job.execution_id
+            # 与续租、其他回收器互斥；读取候选后状态仍可能变化。
+            claimed = db.execute(update(IngestJob).where(
+                IngestJob.id == job.id, IngestJob.status == "running", expired,
+                IngestJob.execution_id == revision,
+            ).values(status="queued", stage="queued", execution_id=None, lease_expires_at=None)
+              .execution_options(synchronize_session=False))
+            if claimed.rowcount != 1:
+                continue
+            # 旧版没有记录执行批次，只处理未发布的 pending 行。
             staged = list(db.scalars(select(Chunk.id).join(Document, Chunk.document_id == Document.id).where(
                 Chunk.document_id == document.id, Chunk.ingest_revision.isnot(None),
+                Chunk.ingest_revision == revision if revision else Chunk.vector_status == "pending",
                 or_(Document.active_revision.is_(None), Chunk.ingest_revision != Document.active_revision),
             )).all())
             if staged:
                 db.execute(delete(Chunk).where(Chunk.id.in_(staged)))
-            job.status, job.stage = "queued", "queued"
-            append_run_log(job, started, "服务重启：上次执行被中断，已重新排队，将从入口重新执行", "WARNING")
+            db.refresh(job)
+            append_run_log(job, started, "租约过期或旧服务重启：上次执行被中断，已重新排队，将从入口重新执行", "WARNING")
             job.stage_history = [*(job.stage_history or []),
-                                 {"stage": "queued", "elapsed_ms": 0, "detail": "服务重启后重新排队"}]
+                                 {"stage": "queued", "elapsed_ms": 0, "detail": "租约过期后重新排队"}]
         result.append((job.id, document.id, staged))
     if result:
         db.commit()
@@ -97,3 +105,17 @@ def startup_maintenance() -> dict[str, int]:
         logger.info("发现 %d 个被中断的入库任务，已重新排队", len(pending))
         threading.Thread(target=_run_queue, args=(pending,), name="job-resume", daemon=True).start()
     return summary
+
+
+def recovery_loop(stop: threading.Event) -> None:
+    """进程重启时租约可能尚未过期，不能只在启动时检查一次。"""
+    from app.services.connectors import close_stale_runs
+
+    while not stop.wait(30):
+        try:
+            with SessionLocal() as db:
+                close_stale_runs(db)
+                pending = collect_resumable_jobs(db) if settings.resume_jobs_on_startup else []
+            _run_queue(pending)
+        except Exception:
+            logger.exception("周期回收入库任务失败")

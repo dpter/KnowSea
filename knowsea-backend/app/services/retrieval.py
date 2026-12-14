@@ -14,18 +14,16 @@
 
 import logging
 from datetime import date
-from typing import Iterable
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
 from app.core.config import settings
 from app.core.utils import Timer
-from app.db.models import Chunk, Document
+from app.db.models import Chunk, Document, KnowledgeBase
 from app.db.publication import published_chunk
 from app.integrations.vectorstores import get_vector_store
-from app.integrations.vectorstores.base import ScoredChunk
 from app.integrations.vectorstores.keyword import KeywordVectorStore
 from app.schemas.retrieval import RetrievedChunk, RouteStat, SearchRequest, SearchResponse
 from app.services.rerank import reciprocal_rank_fusion, rerank_docs, set_rerank_override
@@ -64,30 +62,67 @@ def _image_urls(chunk: Chunk) -> list[str]:
     return urls
 
 
-def _apply_filters(stmt, filters: dict | None):
-    """把请求里的元数据过滤条件落到 SQL；未知键一律忽略。"""
-    if not filters:
-        # 默认只召回仍在有效期内的文档：失效制度继续参与召回会给出过期答案
-        if settings.retrieve_valid_only:
-            today = date.today().isoformat()
-            stmt = stmt.where(or_(Document.valid_to.is_(None), Document.valid_to == "",
-                                  Document.valid_to >= today))
-        return stmt
-
+def _eligible(kb_ids, access: AccessScope | None, filters: dict):
+    """关键词计分前和向量结果回填时使用同一组条件。"""
+    conditions = [Chunk.kb_id == Document.kb_id,
+                  Document.kb_id.in_(select(KnowledgeBase.id).where(KnowledgeBase.status == "active"))]
+    if kb_ids is not None:
+        conditions.append(Document.kb_id.in_(kb_ids))
+    if access is not None and not access.is_admin:
+        if access.security_levels is not None:
+            conditions.append(Document.security_level.in_(access.security_levels))
+        if access.departments is not None:
+            conditions.append(Document.department.in_(access.departments))
     for key, column in _FILTER_FIELDS.items():
         value = filters.get(key)
-        if value in (None, "", [], {}):
-            continue
-        if isinstance(value, (list, tuple, set)):
-            stmt = stmt.where(column.in_([str(v) for v in value]))
-        else:
-            stmt = stmt.where(column == str(value))
-
+        if value not in (None, "", [], {}):
+            conditions.append(column.in_([str(v) for v in value]) if isinstance(value, (list, tuple, set))
+                              else column == str(value))
     if filters.get("valid_only", settings.retrieve_valid_only):
-        today = date.today().isoformat()
-        stmt = stmt.where(or_(Document.valid_to.is_(None), Document.valid_to == "",
-                              Document.valid_to >= today))
-    return stmt
+        conditions.append(or_(Document.valid_to.is_(None), Document.valid_to == "",
+                              Document.valid_to >= date.today().isoformat()))
+    if settings.retrieval_min_quality > 0:
+        conditions.append(Chunk.quality_score >= settings.retrieval_min_quality)
+    return and_(*conditions)
+
+
+def _recall(db, store, request, kb_ids, eligible, depth):
+    def fetch(routes):
+        ids = {item.chunk_id for hits in routes.values() for item in hits}
+        if not ids:
+            return {}
+        rows = db.execute(select(Chunk, Document.title).join(Document).where(
+            Chunk.id.in_(ids), published_chunk(), eligible))
+        return {chunk.id: (chunk, title) for chunk, title in rows}
+
+    if not isinstance(store, KeywordVectorStore):
+        # 向量索引只存库 ID。过滤后不足时最多扩大两次，保留原有每路深度预算。
+        limit = depth
+        for _ in range(3):
+            routes = store.search_routes(db=db, query=request.query, top_k=limit, kb_ids=kb_ids)
+            if request.mode != "hybrid":
+                wanted = "dense" if request.mode == "vector" else "sparse"
+                routes = {name: hits for name, hits in routes.items() if name == wanted}
+            had_dense = bool(routes.get("dense"))
+            if "dense" in routes and request.threshold > 0:
+                routes["dense"] = [hit for hit in routes["dense"] if hit.score >= request.threshold]
+            saturated = any(len(hits) >= limit for hits in routes.values())
+            found = fetch(routes)
+            if len(found) >= min(request.top_k, depth) or not saturated or limit >= 400:
+                break
+            limit = min(400, limit * 2)
+        if found:
+            return ({name: [hit for hit in hits if hit.chunk_id in found][:depth]
+                     for name, hits in routes.items()}, found)
+        # 有稠密结果但被分数门槛排除时，不用关键词绕过显式阈值。
+        if request.threshold and had_dense and not routes["dense"]:
+            return routes, {}
+        logger.info("%s 未返回可用结果，降级关键词召回", type(store).__name__)
+        store = KeywordVectorStore()
+    # 关键词后端不冒充 BM25 或向量召回；通过 routes 明示实际通道。
+    routes = {"keyword": store.search(db=db, query=request.query, top_k=depth,
+                                      kb_ids=kb_ids, eligible=eligible)}
+    return routes, fetch(routes)
 
 
 def _expand_sections(db: Session, top: list[RetrievedChunk], max_chars: int) -> None:
@@ -184,47 +219,12 @@ class RetrievalService:
                                       chunks=[], took_ms=0)
 
         with Timer() as timer:
-            def fetch_rows(chunk_ids: Iterable[str]):
-                ids = list(dict.fromkeys(chunk_ids))
-                if not ids:
-                    return []
-                stmt = (select(Chunk, Document.title)
-                        .join(Document, Chunk.document_id == Document.id)
-                        .where(Chunk.id.in_(ids), published_chunk()))
-                if kb_ids is not None:
-                    stmt = stmt.where(Document.kb_id.in_(kb_ids))
-                if access is not None and not access.is_admin:
-                    if access.security_levels is not None:
-                        stmt = stmt.where(Document.security_level.in_(access.security_levels))
-                    if access.departments is not None:
-                        stmt = stmt.where(Document.department.in_(access.departments))
-                stmt = _apply_filters(stmt, request.filters)
-                return db.execute(stmt).all()
-
-            # 第一段：多路召回
-            routes: dict[str, list[ScoredChunk]] = store.search_routes(
-                db=db, query=request.query, top_k=depth, kb_ids=kb_ids,
-            )
-            # 按请求模式裁剪通道：vector 只走稠密语义，bm25 只走稀疏词法，hybrid 两路都走
-            if request.mode != "hybrid" and routes:
-                wanted = "dense" if request.mode == "vector" else "sparse"
-                routes = {name: hits for name, hits in routes.items() if name == wanted}
-            all_ids = [item.chunk_id for hits in routes.values() for item in hits]
-            rows = fetch_rows(all_ids)
-            # 只召回未发布 / 已退役的向量时，同样视为索引不可用，降级关键词召回。
-            if not rows and not isinstance(store, KeywordVectorStore):
-                logger.warning("%s 未返回可用结果，降级关键词召回", type(store).__name__)
-                routes = {"keyword": KeywordVectorStore().search(
-                    db=db, query=request.query, top_k=depth, kb_ids=kb_ids,
-                )}
-                rows = fetch_rows([item.chunk_id for item in routes["keyword"]])
-
-            if not rows:
-                return SearchResponse(query=request.query, mode=request.mode,
-                                      total=0, chunks=[], took_ms=timer.elapsed_ms)
-
-            # 第二段：回业务库取正文与元数据（事实来源）
-            chunk_map = {c.id: (c, title) for c, title in rows}
+            eligible = _eligible(kb_ids, access, request.filters)
+            routes, chunk_map = _recall(db, store, request, kb_ids, eligible, depth)
+            if not chunk_map:
+                return SearchResponse(query=request.query, mode=request.mode, total=0, chunks=[],
+                                      routes=[RouteStat(name=k, hit_count=0, weight=_route_weight(k)) for k in routes],
+                                      took_ms=timer.elapsed_ms)
 
             # 汇总每个切片在各通道的命中情况；向量库里有但业务库没有的直接丢弃
             per_chunk: dict[str, dict] = {}
@@ -238,17 +238,9 @@ class RetrievalService:
                     entry["routes"][route_name] = {"score": item.score, "rank": rank}
 
             candidates: list[RetrievedChunk] = []
-            min_quality = settings.retrieval_min_quality
             for chunk_id, entry in per_chunk.items():
                 dense = entry["routes"].get("dense")
-                # 阈值只对可比量纲的稠密分生效；稀疏分是词法内积，不能与余弦阈值比较
-                if dense and request.threshold > 0 and dense["score"] < request.threshold:
-                    if not entry["routes"].get("sparse"):
-                        continue
                 chunk = entry["chunk"]
-                # 质量分门槛：入库时算出来的分数必须真的影响召回，否则只是页面上的装饰数字
-                if min_quality > 0 and (chunk.quality_score or 0.0) < min_quality:
-                    continue
                 primary = dense or next(iter(entry["routes"].values()))
                 candidates.append(RetrievedChunk(
                     chunk_id=chunk.id,

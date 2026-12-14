@@ -5,13 +5,14 @@ import logging
 import time
 
 import httpx
-from sqlalchemy import case, delete, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core.errors import APIError, ConflictError
 from app.core.logging_utils import bind_log_context, reset_log_context
 from app.core.utils import new_id
 from app.db.base import SessionLocal
+from app.db.leases import LeaseLost, deadline, heartbeat, renew
 from app.db.models import Chunk, Document, IngestJob
 from app.db.publication import check_connector_target
 from app.import_process.main_graph import ImportRun, WorkflowError, build_import_graph
@@ -37,6 +38,7 @@ def enqueue(db: Session, document: Document, operator: str | None, job: IngestJo
     else:
         changed = db.execute(update(IngestJob).where(IngestJob.id == ident,
             IngestJob.document_id == document.id, IngestJob.status.in_(("failed", "cancelled"))).values(
+                execution_id=None, lease_expires_at=None,
                 attempt=IngestJob.attempt + 1, stage="queued", status="queued",
                 error_code=None, error_message=None, duration_ms=0, stage_history=None, run_logs=None))
         if changed.rowcount != 1:
@@ -63,18 +65,33 @@ def process_document(job_id: str, document_id: str) -> None:
             doc = db.get(Document, document_id)
             if not doc or doc.active_job_id != job_id:
                 return
+            execution_id = new_id("rev", 32)
             claimed = db.execute(update(IngestJob).where(IngestJob.id == job_id,
                 IngestJob.document_id == document_id, IngestJob.status == "queued").values(
-                    status="running", stage="validating"))
+                    status="running", stage="validating", execution_id=execution_id, lease_expires_at=deadline()))
             if claimed.rowcount != 1:
                 return
             db.commit()
             job = db.get(IngestJob, job_id)
+            if not job or job.execution_id != execution_id:
+                return
             try:
                 run = ImportRun(db, doc, job, started)
-                build_import_graph(run).invoke({})
+                with heartbeat(SessionLocal, IngestJob, job_id, execution_id):
+                    build_import_graph(run).invoke({})
             except Exception as exc:
                 db.rollback()
+                try:
+                    renew(db, IngestJob, job_id, execution_id)
+                except LeaseLost:
+                    db.rollback()
+                    # 迟到的 upsert 可能晚于回收器清理；绝不能删除已成功发布的批次。
+                    published = db.scalar(select(Document.active_revision).where(Document.id == document_id))
+                    db.rollback()
+                    if run and published != execution_id:
+                        _remove_vectors(run, run.attempted_ids)
+                    return
+                job.lease_expires_at = None
                 if isinstance(exc, WorkflowError):
                     code, message = exc.code, str(exc)
                 elif isinstance(exc, APIError):

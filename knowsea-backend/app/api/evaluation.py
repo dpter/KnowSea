@@ -10,7 +10,7 @@ from app.core.auth import AccessScope
 from app.core.errors import NotFoundError
 from app.core.utils import new_id
 from app.db.base import get_db
-from app.db.models import EvaluationCase, EvaluationRun, EvaluationSet
+from app.db.models import EvaluationCase, EvaluationRun, EvaluationSet, KnowledgeBase
 from app.schemas.evaluation import (
     EvaluationRunOut, EvaluationRunRequest, EvaluationSetCreate, EvaluationSetOut,
 )
@@ -39,10 +39,13 @@ def list_sets(
     rows = db.query(EvaluationSet, counts.c.case_count, counts.c.refuse_count).outerjoin(
         counts, EvaluationSet.id == counts.c.set_id,
     ).order_by(EvaluationSet.created_at.desc()).all()
+    kb_ids = {kb for item, _, _ in rows for kb in (item.kb_ids or [])}
+    names = dict(db.query(KnowledgeBase.id, KnowledgeBase.name).filter(KnowledgeBase.id.in_(kb_ids)).all()) if kb_ids else {}
     items = []
     for item, case_count, refuse_count in rows:
         items.append({
             **EvaluationSetOut.model_validate(item).model_dump(),
+            "kb_names": [names.get(kb, kb) for kb in (item.kb_ids or [])],
             "case_count": case_count or 0,
             "refuse_count": refuse_count or 0,
         })

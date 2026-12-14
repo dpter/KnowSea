@@ -1,11 +1,11 @@
 <script setup lang="ts">
+import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { iconMap } from '@/data/menu'
-import { chatApi, knowledgeApi } from '@/api'
+import { chatApi } from '@/api'
 import { checkBackend } from '@/api/client'
 import { imgUrl } from '@/api/urls'
-import type { KnowledgeBase } from '@/api/types'
 
 interface Citation { doc: string; loc: string; quote: string; score: string; images?: string[] }
 interface TraceStep { name: string; detail: string; cost: string }
@@ -26,7 +26,6 @@ interface SessionItem { id: string; title: string; time: string; active: boolean
 
 /** 空串代表「全部知识库」：请求时不携带 knowledge_base_ids 过滤 */
 const kb = ref('')
-const kbOptions = ref<KnowledgeBase[]>([])
 const apiOnline = ref<boolean | null>(null)
 const input = ref('')
 const messagesRef = ref<HTMLElement | null>(null)
@@ -44,6 +43,28 @@ let reqSeq = 0
 
 // 初始为空：历史会话和消息全部来自后端接口，接口没数据就展示空状态，不冒充真实记录
 const sessions = ref<SessionItem[]>([])
+const sessionPage = ref(0)
+const sessionTotal = ref(0)
+const listing = ref(false)
+
+async function loadSessions() {
+  if (listing.value) return
+  listing.value = true
+  try {
+    const page = await chatApi.sessionPage(sessionPage.value + 1, 20)
+    const known = new Set(sessions.value.map(item => item.id))
+    sessions.value.push(...page.items.filter(s => !known.has(s.id)).map(s => ({
+      id: s.id, title: s.title, active: s.id === currentSessionId.value,
+      time: s.created_at ? new Date(s.created_at).toLocaleDateString('zh-CN') : '—',
+    })))
+    sessionPage.value = page.page
+    sessionTotal.value = page.total
+  } catch (error: any) {
+    ElMessage.error(`会话列表加载失败：${error.message}`)
+  } finally {
+    listing.value = false
+  }
+}
 const messages = ref<Message[]>([])
 
 const quickQuestions = ['设备点检表在哪里下载？', '差旅报销标准是多少？', '设备报警 E027 怎么处理？', '今年年假天数是多少？']
@@ -55,15 +76,6 @@ function now() {
 async function scrollBottom() {
   await nextTick()
   if (messagesRef.value) messagesRef.value.scrollTop = messagesRef.value.scrollHeight
-}
-
-async function loadKnowledgeBases() {
-  try {
-    const res = await knowledgeApi.listKb({ size: 100 })
-    kbOptions.value = res.items.filter(k => k.status === 'active')
-  } catch (e: any) {
-    ElMessage.warning(`无法加载知识库列表：${e?.message || '请确认后端已启动'}`)
-  }
 }
 
 async function send(question?: string) {
@@ -102,6 +114,7 @@ async function send(question?: string) {
       // 首轮成功后后端才创建会话：记住真实 id，并把新会话补进左侧列表
       currentSessionId.value = result.session_id
       sessions.value.forEach(s => { s.active = false })
+      sessionTotal.value++
       sessions.value.unshift({ id: result.session_id, title: q, time: '刚刚', active: true })
     }
   } catch (e: any) {
@@ -227,13 +240,8 @@ onMounted(async () => {
   try {
     apiOnline.value = await checkBackend()
     if (!apiOnline.value) return
-    await loadKnowledgeBases()
-    const list = await chatApi.sessions()
+    await loadSessions()
     if (initialSeq !== reqSeq) return
-    // 无论是否为空都覆盖本地状态：后端没有会话时展示空态，而不是残留假历史
-    sessions.value = list.map((s: any, i: number) => ({
-      id: String(s.id), title: s.title, time: s.created_at ? new Date(s.created_at).toLocaleDateString('zh-CN') : '—', active: i === 0,
-    }))
     if (sessions.value.length) await selectSession(sessions.value[0])
   } catch (e: any) {
     apiOnline.value = false
@@ -275,10 +283,7 @@ const activeQuestion = computed(() => {
         <span class="chat-title">对话工作台</span>
         <el-divider direction="vertical" />
         <span class="toolbar-label">知识库</span>
-        <el-select v-model="kb" :disabled="busy" size="default" style="width: 180px">
-          <el-option label="全部知识库" value="" />
-          <el-option v-for="k in kbOptions" :key="k.id" :label="k.name" :value="k.id" />
-        </el-select>
+        <KnowledgeSelect v-model="kb" :disabled="busy" size="default" style="width: 180px" active-only all-option />
         <el-tag v-if="apiOnline !== null" :type="apiOnline ? 'success' : 'danger'" effect="light" size="small" class="kb-status">
           {{ apiOnline ? '后端已连接' : '后端未连接' }}
         </el-tag>
@@ -292,11 +297,16 @@ const activeQuestion = computed(() => {
     <div class="chat-body">
       <div class="chat-sessions card-surface">
         <div class="sessions-title">历史会话</div>
-        <div v-for="s in sessions" :key="s.id" class="session-item" :class="{ active: s.active }" @click="selectSession(s)">
-          <el-icon><component :is="iconMap.ChatDotRound" /></el-icon>
-          <div class="session-info"><div class="session-name">{{ s.title }}</div><div class="session-time">{{ s.time }}</div></div>
+        <div style="overflow-y: auto">
+          <div v-for="s in sessions" :key="s.id" class="session-item" :class="{ active: s.active }" @click="selectSession(s)">
+            <el-icon><component :is="iconMap.ChatDotRound" /></el-icon>
+            <div class="session-info"><div class="session-name">{{ s.title }}</div><div class="session-time">{{ s.time }}</div></div>
+          </div>
+          <el-button v-if="sessions.length < sessionTotal || !sessionPage" text :loading="listing" @click="loadSessions">
+            {{ sessionPage ? '加载更多' : '重新加载' }}
+          </el-button>
         </div>
-        <div v-if="!sessions.length" class="sessions-empty">暂无历史会话，从右侧提问开始</div>
+        <div v-if="sessionPage && !sessions.length" class="sessions-empty">暂无历史会话，从右侧提问开始</div>
         <div class="sessions-tip">当前演示支持多轮上下文与引用溯源</div>
       </div>
 

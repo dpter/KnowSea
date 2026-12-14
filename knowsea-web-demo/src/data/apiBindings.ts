@@ -30,12 +30,6 @@ const kbNames: Record<string, string> = {
   'kb-policy': '制度规范库',
 }
 
-const docStatus: Record<string, string> = {
-  uploaded: '草稿', queued: '排队中', parsing: '解析中', chunking: '切分中',
-  embedding: '向量化中', indexing: '入库中', ready: '生效',
-  reprocessing: '处理中', inactive: '停用', failed: '失败', deleted: '已删除',
-}
-
 const feedbackType: Record<string, string> = {
   like: '赞', dislike: '踩', correct: '纠错', miss: '未命中',
 }
@@ -94,57 +88,6 @@ const bindings: Record<string, Binding[]> = {
           status: kb.status === 'active' ? '生效' : '停用',
           owner: kb.owner || '—',
         }))
-      },
-    },
-  ],
-
-  '/data/knowledge/documents': [
-    {
-      sectionTitle: '文档列表',
-      load: async () => {
-        const { items: kbs } = await knowledgeApi.listKb({ size: 100 })
-        const lists = await Promise.all(kbs.map(kb => knowledgeApi.listDocuments(kb.id).catch(() => ({ items: [] }))))
-        const names: Record<string, string> = Object.fromEntries(kbs.map(kb => [kb.id, kb.name]))
-        return lists.flatMap(r => r.items).map(d => ({
-          name: d.title,
-          kb: names[d.kb_id] || d.kb_id,
-          version: d.version,
-          valid: d.valid_to || '长期',
-          status: docStatus[d.status] || d.status,
-          dept: d.department || '—',
-          level: d.security_level,
-          tags: (d.tags || []).join(', '),
-          uploader: d.uploader || '—',
-          time: fmtTime(d.updated_at),
-        }))
-      },
-    },
-  ],
-
-  '/scene/chat/history': [
-    {
-      sectionTitle: '问答记录',
-      load: async () => {
-        const sessions = await chatApi.sessions()
-        const rows = await Promise.all(sessions.map(async s => {
-          const msgs = await chatApi.messages(s.id).catch(() => [])
-          const user = msgs.find(m => m.role === 'user')
-          const assistant = msgs.find(m => m.role === 'assistant')
-          const kbName = s.kb_id ? (kbNames[s.kb_id] || s.kb_id) : '自动路由'
-          const fb = assistant?.feedback
-          return {
-            id: s.id,
-            question: user?.content || s.title,
-            kb: kbName,
-            hits: assistant?.citations?.length ?? 0,
-            model: assistant?.model || '—',
-            token: assistant?.token ?? 0,
-            latency: `${assistant?.latency_ms ?? 0}ms`,
-            feedback: fb === 'like' ? '赞' : fb === 'dislike' ? '踩' : '无',
-            time: fmtTime(s.created_at),
-          }
-        }))
-        return rows
       },
     },
   ],
