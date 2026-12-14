@@ -2,7 +2,7 @@
 
 import { del, get, patch, post, postForm, put } from './client'
 import type {
-  ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, EvalRunItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
+  ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
   IngestJob, InstanceTestResult, KnowledgeBase, ModelChange, ModelInstance, ModelProvider, ModelRoute,
   Page, RecentUpload, RetrievalConfigItem, RetrievalDepth, SearchResult, UploadCapabilities,
 } from './types'
@@ -32,6 +32,10 @@ export const documentApi = {
   chunks: (params?: { keyword?: string; kb_id?: string; document_id?: string; vector_status?: string; page?: number; size?: number }) =>
     get<Page<ChunkItem>>('/documents/chunks', params),
   chunkStats: () => get<ChunkStats>('/documents/chunks/stats'),
+  jobs: (params?: { status?: string; source_type?: string; kb_id?: string; keyword?: string; page?: number; size?: number }) =>
+    get<Page<JobItem>>('/jobs/list', params),
+  jobStats: () => get<JobStats>('/jobs/stats'),
+  failureStats: () => get<FailureStats>('/jobs/failure-stats'),
   manage: (params?: { keyword?: string; kb_id?: string; status?: string; page?: number; size?: number }) =>
     get<Page<DocumentItem>>('/documents/manage', params),
   manageStats: () => get<DocumentStats>('/documents/manage/stats'),

@@ -44,6 +44,8 @@ doc_router = APIRouter(prefix="/documents", tags=["documents"])
 job_router = APIRouter(prefix="/jobs", tags=["jobs"])
 # 静态路径必须在 doc_router 的 /{document_id} 之前注册，否则会被动态路由吃掉
 chunk_router = APIRouter(prefix="/documents", tags=["documents"])
+# /jobs/list 必须在 job_router 的 /{job_id} 之前注册
+job_list_router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 logger = logging.getLogger("knowsea.knowledge")
 
@@ -628,4 +630,116 @@ def document_stats(
         "expiring": sum(1 for d in rows if d.valid_to and today <= d.valid_to <= soon),
         "expired": sum(1 for d in rows if d.valid_to and d.valid_to < today),
         "total_chunks": sum(d.chunk_count or 0 for d in rows),
+    }
+
+
+# ---------- 全局任务中心 ----------
+
+@job_list_router.get("/list", summary="全局入库任务列表")
+def list_jobs(
+    status: Optional[str] = Query(None, description="queued/running/success/failed"),
+    source_type: Optional[str] = Query(None, description="upload/connector"),
+    kb_id: Optional[str] = None,
+    keyword: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    """跨文档任务列表；上传与业务系统来源都在这里，权限 SQL 层下推。"""
+    stmt = (select(IngestJob, Document.title, Document.kb_id, KnowledgeBase.name)
+            .outerjoin(Document, IngestJob.document_id == Document.id)
+            .outerjoin(KnowledgeBase, Document.kb_id == KnowledgeBase.id))
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    if status:
+        stmt = stmt.where(IngestJob.status == status)
+    if source_type:
+        stmt = stmt.where(IngestJob.source_type == source_type)
+    if kb_id:
+        stmt = stmt.where(Document.kb_id == kb_id)
+    if keyword:
+        stmt = stmt.where(or_(Document.title.contains(keyword), IngestJob.id.contains(keyword)))
+
+    total = len(db.scalars(stmt).all())
+    rows = db.execute(stmt.order_by(IngestJob.created_at.desc(), IngestJob.id)
+                      .offset((page - 1) * size).limit(size)).all()
+    items = []
+    for job, title, doc_kb, kb_name in rows:
+        out = JobOut.model_validate(job).model_dump()
+        out.update({"document_title": title or "", "kb_id": doc_kb or "",
+                    "kb_name": kb_name or ""})
+        items.append(out)
+    return Page(items=items, total=total, page=page, size=size)
+
+
+@job_list_router.get("/stats", summary="任务统计")
+def job_stats(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    stmt = select(IngestJob).outerjoin(
+        Document, IngestJob.document_id == Document.id)
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    rows = db.scalars(stmt).all()
+    return {
+        "total": len(rows),
+        "running": sum(1 for j in rows if j.status in ("queued", "running")),
+        "success": sum(1 for j in rows if j.status == "success"),
+        "failed": sum(1 for j in rows if j.status in ("failed", "cancelled")),
+        "upload": sum(1 for j in rows if j.source_type == "upload"),
+        "connector": sum(1 for j in rows if j.source_type == "connector"),
+        "avg_duration_ms": int(sum(j.duration_ms or 0 for j in rows) / len(rows)) if rows else 0,
+    }
+
+
+# ---------- 失败任务统计 ----------
+
+# 源文档本身有问题，重试会重复失败，需要人工处理
+_MANUAL_CODES = {
+    "EMPTY_FILE", "INVALID_FILENAME", "INVALID_PDF", "INVALID_TEXT_ENCODING",
+    "INVALID_SOURCE", "EMPTY_PARSE_RESULT", "PARSER_SECTION_EMPTY",
+    "UNSUPPORTED_CAPABILITY", "INDEX_BACKEND_UNSUPPORTED",
+}
+
+
+@job_list_router.get("/failure-stats", summary="失败任务统计与重试建议")
+def failure_stats(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    stmt = select(IngestJob).outerjoin(
+        Document, IngestJob.document_id == Document.id).where(
+        IngestJob.status.in_(("failed", "cancelled")))
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    jobs = db.scalars(stmt).all()
+
+    by_code: dict[str, int] = {}
+    manual = 0
+    for job in jobs:
+        code = job.error_code or "UNKNOWN"
+        by_code[code] = by_code.get(code, 0) + 1
+        if code in _MANUAL_CODES:
+            manual += 1
+
+    today = date.today().isoformat()
+    retried_today = 0
+    for job in db.scalars(select(IngestJob).where(IngestJob.attempt > 0)).all():
+        updated = job.updated_at.isoformat() if job.updated_at else ""
+        if updated[:10] == today:
+            retried_today += 1
+
+    suggestions = [
+        {"code": code, "count": count,
+         "action": "manual" if code in _MANUAL_CODES else "retry"}
+        for code, count in sorted(by_code.items(), key=lambda x: -x[1])
+    ]
+    return {
+        "failed": len(jobs),
+        "retryable": len(jobs) - manual,
+        "manual": manual,
+        "retried_today": retried_today,
+        "by_code": suggestions,
     }

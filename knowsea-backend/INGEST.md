@@ -210,3 +210,25 @@ python -m unittest discover -s tests -v
 两者都在 `chunk_router` 上（静态路径先于 `/{document_id}` 注册），
 并按当前用户的知识库、密级、部门做 SQL 层权限下推。
 历史文档的 `file_size` 等字段可能为 NULL，`DocumentOut` 已放宽以兼容。
+
+## 任务中心（管线监控）
+
+- `GET /api/v1/jobs/list`：全局任务列表，支持 status / source_type / kb_id / keyword 过滤与分页，
+  带出文档标题、知识库名；权限 SQL 层下推。静态路径在独立的 `job_list_router` 上，
+  必须先于 `job_router` 的 `/{job_id}` 注册。
+- `GET /api/v1/jobs/stats`：任务统计（总数、处理中、成功、失败、上传/业务系统来源、平均耗时）。
+
+`IngestJob.source_type` 在入队时从 `Document.source_type` 继承（upload / connector），
+历史任务由迁移补默认值 upload。业务系统接入产生的任务会自动出现在任务中心。
+
+前端：管线监控页为全局任务列表，点"处理详情"打开共用弹窗 `IngestTaskDialog.vue`
+（执行日志 + 阶段时间线，处理中自动刷新），"查看已发布切片"跳转到切片管理页并带 document_id 过滤。
+
+## 失败重试
+
+- `GET /api/v1/jobs/failure-stats`：失败任务按错误码归类，区分"可安全重试"与"需人工介入"，
+  统计今日重试次数。人工介入的错误码集中在源文档问题（EMPTY_FILE / INVALID_PDF /
+  PARSER_SECTION_EMPTY / INVALID_TEXT_ENCODING 等），这类重试不会成功。
+- 重试沿用 `POST /jobs/{job_id}/retry`，复用同一任务 ID 与幂等键，不产生重复版本。
+
+前端失败重试页：统计卡、错误码归类、失败列表、单任务重试与详情日志。

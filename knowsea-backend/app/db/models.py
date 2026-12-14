@@ -150,6 +150,8 @@ class IngestJob(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="任务ID")
     document_id: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="关联文档ID")
+    source_type: Mapped[str] = mapped_column(
+        String(32), default="upload", comment="任务来源：upload上传/connector业务系统")
     stage: Mapped[str] = mapped_column(String(32), default="queued", comment="当前阶段：queued/parsing/chunking/indexing等")
     status: Mapped[str] = mapped_column(String(20), default="queued", comment="状态：queued/running/success/failed")
     stage_history: Mapped[Optional[list[dict[str, str | int]]]] = mapped_column(JSON, comment="本次执行经过的阶段")

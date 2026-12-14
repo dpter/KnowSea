@@ -9,6 +9,8 @@ import RetrievalConfigPage from '@/views/RetrievalConfigPage.vue'
 import ModelManagePage from '@/views/ModelManagePage.vue'
 import ChunkManagePage from '@/views/ChunkManagePage.vue'
 import DocumentManagePage from '@/views/DocumentManagePage.vue'
+import PipelineMonitorPage from '@/views/PipelineMonitorPage.vue'
+import JobRetryPage from '@/views/JobRetryPage.vue'
 import Login from '@/views/Login.vue'
 
 const viewComponents: Record<string, any> = {
@@ -18,6 +20,8 @@ const viewComponents: Record<string, any> = {
   modelLlm: ModelManagePage,
   chunkManage: ChunkManagePage,
   documentManage: DocumentManagePage,
+  pipelineMonitor: PipelineMonitorPage,
+  jobRetry: JobRetryPage,
 }
 
 const children: RouteRecordRaw[] = flatRoutes.map(r => ({

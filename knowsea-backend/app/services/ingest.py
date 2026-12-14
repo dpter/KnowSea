@@ -29,7 +29,8 @@ def enqueue(db: Session, document: Document, operator: str | None, job: IngestJo
     if result.rowcount != 1:
         raise ConflictError("该文档已有处理任务", code="DOCUMENT_JOB_ACTIVE")
     if job is None:
-        job = IngestJob(id=ident, document_id=document.id, stage="queued", status="queued", operator=operator)
+        job = IngestJob(id=ident, document_id=document.id, stage="queued", status="queued",
+                        operator=operator, source_type=document.source_type or "upload")
         db.add(job)
     else:
         changed = db.execute(update(IngestJob).where(IngestJob.id == ident,

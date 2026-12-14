@@ -8,7 +8,8 @@ _ADDITIONS = {
         "active_revision": "VARCHAR(64)", "active_job_id": "VARCHAR(64)",
         "file_size": "BIGINT",
     },
-    "ingest_jobs": {"stage_history": "JSON", "run_logs": "JSON"},
+    "ingest_jobs": {"stage_history": "JSON", "run_logs": "JSON",
+                    "source_type": "VARCHAR(32) DEFAULT 'upload'"},
     "chunks": {
         "ingest_revision": "VARCHAR(64)", "block_order": "INTEGER",
         "block_type": "VARCHAR(20)", "search_text": "TEXT",

@@ -135,6 +135,7 @@ class JobLogOut(BaseModel):
 class JobOut(ORMModel):
     id: str
     document_id: Optional[str]
+    source_type: str = "upload"
     stage: str
     status: str
     stage_history: Optional[list[JobStageOut]] = None

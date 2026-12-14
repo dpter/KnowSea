@@ -207,9 +207,34 @@ export interface IngestRunLog {
   message: string
 }
 
+export interface JobItem extends IngestJob {
+  document_title?: string
+  kb_id?: string
+  kb_name?: string
+}
+
+export interface FailureStats {
+  failed: number
+  retryable: number
+  manual: number
+  retried_today: number
+  by_code: Array<{ code: string; count: number; action: 'retry' | 'manual' }>
+}
+
+export interface JobStats {
+  total: number
+  running: number
+  success: number
+  failed: number
+  upload: number
+  connector: number
+  avg_duration_ms: number
+}
+
 export interface IngestJob {
   id: string
   document_id?: string | null
+  source_type?: string
   stage: string
   status: string
   stage_history?: IngestStage[] | null

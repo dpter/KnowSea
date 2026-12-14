@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { documentApi, knowledgeApi } from '@/api'
 import type { ChunkItem, ChunkStats, KnowledgeBase, Page } from '@/api/types'
 
+const route = useRoute()
 const loading = ref(false)
 const rows = ref<ChunkItem[]>([])
 const total = ref(0)
@@ -12,7 +14,7 @@ const kbs = ref<KnowledgeBase[]>([])
 const page = ref(1)
 const size = ref(20)
 
-const filters = reactive({ keyword: '', kb_id: '', vector_status: '' })
+const filters = reactive({ keyword: '', kb_id: '', vector_status: '', document_id: '' })
 
 const statusType = (s: string) => s === 'ready' ? 'success' : s === 'failed' ? 'danger' : 'warning'
 
@@ -24,6 +26,7 @@ async function load() {
         keyword: filters.keyword || undefined,
         kb_id: filters.kb_id || undefined,
         vector_status: filters.vector_status || undefined,
+        document_id: filters.document_id || undefined,
         page: page.value, size: size.value,
       }),
       documentApi.chunkStats(),
@@ -58,7 +61,11 @@ function summary(v: string | number) {
   return String(v ?? 0)
 }
 
-onMounted(load)
+onMounted(() => {
+  const docId = String(route.query.document_id || '')
+  if (docId) filters.document_id = docId
+  load()
+})
 </script>
 
 <template>

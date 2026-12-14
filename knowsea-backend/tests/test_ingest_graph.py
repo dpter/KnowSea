@@ -505,3 +505,97 @@ class DocumentManagementTests(TestCase):
         self.assertEqual(rows["total"], 1)
         rows = self.client.get(f"{PREFIX}/documents/manage", params={"keyword": "文档A"}).json()
         self.assertEqual(rows["total"], 1)
+
+
+class JobCenterTests(TestCase):
+    def setUp(self):
+        from app.api.deps import current_scope
+        from app.db.base import get_db
+
+        temp = self.enterContext(TemporaryDirectory())
+        self.engine = create_engine(f"sqlite:///{Path(temp, 'jobs.db').as_posix()}")
+        self.addCleanup(self.engine.dispose)
+        Base.metadata.create_all(self.engine)
+        self.sessions = sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        with self.sessions.begin() as db:
+            db.add(KnowledgeBase(id="kb-a", name="库A", status="active"))
+            db.add(KnowledgeBase(id="kb-b", name="库B", status="active"))
+            for i, (kb, source, status) in enumerate([
+                ("kb-a", "upload", "success"), ("kb-a", "connector", "failed"),
+                ("kb-b", "upload", "running"),
+            ]):
+                db.add(Document(id=f"d{i}", kb_id=kb, title=f"文档{i}", status="ready",
+                                source_type=source))
+                db.add(IngestJob(id=f"j{i}", document_id=f"d{i}", source_type=source,
+                                 stage="ready" if status == "success" else "parsing",
+                                 status=status, operator="admin", duration_ms=1000 * (i + 1)))
+        self.enterContext(patch.dict(app.dependency_overrides, {
+            get_db: _yield_session(self.sessions),
+            current_scope: lambda: AccessScope(username="admin", role="admin", is_admin=True),
+        }))
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def test_list_stats_and_filters(self):
+        rows = self.client.get(f"{PREFIX}/jobs/list").json()
+        self.assertEqual(rows["total"], 3)
+        self.assertTrue(all("document_title" in row and "kb_name" in row for row in rows["items"]))
+        stats = self.client.get(f"{PREFIX}/jobs/stats").json()
+        self.assertEqual(stats["upload"], 2)
+        self.assertEqual(stats["connector"], 1)
+        self.assertEqual(stats["failed"], 1)
+
+        connector = self.client.get(f"{PREFIX}/jobs/list", params={"source_type": "connector"}).json()
+        self.assertEqual(connector["total"], 1)
+        failed = self.client.get(f"{PREFIX}/jobs/list", params={"status": "failed"}).json()
+        self.assertEqual(failed["total"], 1)
+        by_kb = self.client.get(f"{PREFIX}/jobs/list", params={"kb_id": "kb-b"}).json()
+        self.assertEqual(by_kb["total"], 1)
+
+    def test_enqueue_inherits_source_type(self):
+        from app.services.ingest import enqueue
+        from app.db.models import Document
+        with self.sessions() as db:
+            doc = Document(id="new-doc", kb_id="kb-a", title="业务系统文档",
+                           status="ready", source_type="connector")
+            db.add(doc)
+            db.commit()
+            job = enqueue(db, doc, "system")
+            self.assertEqual(job.source_type, "connector")
+
+
+class FailureStatsTests(TestCase):
+    def setUp(self):
+        from app.api.deps import current_scope
+        from app.db.base import get_db
+
+        temp = self.enterContext(TemporaryDirectory())
+        self.engine = create_engine(f"sqlite:///{Path(temp, 'fail.db').as_posix()}")
+        self.addCleanup(self.engine.dispose)
+        Base.metadata.create_all(self.engine)
+        self.sessions = sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        with self.sessions.begin() as db:
+            db.add(KnowledgeBase(id="kb-a", name="库A", status="active"))
+            db.add(Document(id="d1", kb_id="kb-a", title="文档1", status="failed"))
+            for i, (code, status) in enumerate([
+                ("EMBEDDING_INCOMPLETE", "failed"), ("PARSER_SECTION_EMPTY", "failed"),
+                ("EMBEDDING_INCOMPLETE", "success"),
+            ]):
+                db.add(IngestJob(id=f"j{i}", document_id="d1", source_type="upload",
+                                 status=status, error_code=code,
+                                 stage="embedding", operator="admin", attempt=i))
+        self.enterContext(patch.dict(app.dependency_overrides, {
+            get_db: _yield_session(self.sessions),
+            current_scope: lambda: AccessScope(username="admin", role="admin", is_admin=True),
+        }))
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def test_failure_stats_classify_codes(self):
+        stats = self.client.get(f"{PREFIX}/jobs/failure-stats").json()
+        self.assertEqual(stats["failed"], 2)
+        self.assertEqual(stats["retryable"], 1)
+        self.assertEqual(stats["manual"], 1)
+        codes = {c["code"]: c for c in stats["by_code"]}
+        self.assertEqual(codes["EMBEDDING_INCOMPLETE"]["action"], "retry")
+        self.assertEqual(codes["PARSER_SECTION_EMPTY"]["action"], "manual")

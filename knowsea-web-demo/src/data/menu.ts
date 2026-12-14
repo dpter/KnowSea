@@ -67,8 +67,8 @@ export const menuGroups: MenuGroup[] = [
         { id: 'retrieval-config', title: '检索配置', icon: 'Setting', view: 'retrieval' },
       ] },
       { id: 'jobs', title: '处理任务', icon: 'Operation', pages: [
-        { id: 'pipeline', title: '管线监控', icon: 'Operation' },
-        { id: 'retry', title: '失败重试', icon: 'RefreshRight' },
+        { id: 'pipeline', title: '管线监控', icon: 'Operation', view: 'pipelineMonitor' },
+        { id: 'retry', title: '失败重试', icon: 'RefreshRight', view: 'jobRetry' },
         { id: 'quality', title: '质量校验', icon: 'DataAnalysis' },
       ] },
     ],
