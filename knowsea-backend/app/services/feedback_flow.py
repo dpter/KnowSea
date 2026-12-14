@@ -28,7 +28,7 @@ def cited_document_ids(db: Session, feedback: Feedback, limit: int = 3) -> list[
     return list(dict.fromkeys(doc_id for doc_id in ids if doc_id))[:limit]
 
 
-def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> list[tuple[str, str]]:
+def apply_update(db: Session, feedback: Feedback, payload, operator: str, *, actor=None) -> list[tuple[str, str]]:
     """应用一次处理并提交；返回需要后台执行的入库任务 [(任务ID, 文档ID)]。"""
     if payload.backflow == "evalset":
         eval_set = db.get(EvaluationSet, payload.set_id or "")
@@ -83,7 +83,7 @@ def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> lis
             if not document or document.active_job_id or document.status in ("inactive", "deleted"):
                 continue
             try:
-                job = enqueue(db, document, operator)
+                job = enqueue(db, document, operator, actor=actor)
             except ConflictError:
                 continue
             pending.append((job.id, document.id))
@@ -94,12 +94,15 @@ def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> lis
     return pending
 
 
-def summary(db: Session, kb_ids: list[str] | None) -> dict:
+def summary(db: Session, kb_ids: list[str] | None, scope=None) -> dict:
     """复核队列统计；kb_ids 为空列表表示没有可见知识库。"""
     stmt = select(Feedback)
     if kb_ids is not None:
         stmt = stmt.where(Feedback.kb_id.in_(kb_ids or [""]))
     items = db.scalars(stmt).all()
+    if scope:
+        from app.services.access import reviewable
+        items = reviewable(db,scope,items)
     week_ago = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=7)
     by_issue: dict[str, int] = {}
     by_type: dict[str, int] = {}

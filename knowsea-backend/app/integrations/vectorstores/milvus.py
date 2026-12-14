@@ -236,6 +236,7 @@ class MilvusVectorStore(VectorStore):
         query: str,
         top_k: int = 20,
         kb_ids: list[str] | None = None,
+        excluded_chunks: list[str] | None = None,
     ) -> dict[str, list[ScoredChunk]]:
         """稠密 + 稀疏两路独立召回；稀疏不可用时只返回稠密路。"""
         try:
@@ -257,6 +258,10 @@ class MilvusVectorStore(VectorStore):
         filt = ""
         if kb_ids:
             filt = f"kb_id in {json.dumps([str(k) for k in kb_ids])}"
+
+        if excluded_chunks:
+            denied = f"chunk_id not in {json.dumps(excluded_chunks)}"
+            filt = f"{filt} and {denied}" if filt else denied
 
         routes: dict[str, list[ScoredChunk]] = {}
         try:

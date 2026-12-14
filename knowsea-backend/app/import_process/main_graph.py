@@ -296,6 +296,8 @@ class ImportRun:
 
     def publish(self, state: ImportState) -> ImportState:
         self.stage("publishing", "确认切片和索引完整后，发布当前文档版本")
+        from app.services.access import authorize_task
+        authorize_task(self.db,self.job.id,self.document)
         if not state["chunk_count"] or state["indexed"] != state["chunk_count"]:
             raise WorkflowError("INDEX_INCOMPLETE", "索引不完整，无法发布")
         renew(self.db, IngestJob, self.job.id, self.revision)

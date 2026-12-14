@@ -21,7 +21,7 @@ const loading = ref(false)
 const running = ref(false)
 const sets = ref<EvalSetDetail[]>([])
 const { runs, refresh: loadRuns, track, pollingError } = useEvaluationRuns()
-const isAdmin = auth.isAdmin
+const canEvaluate = computed(() => auth.hasResource('evaluate'))
 const cases = ref<EvalCase[]>([])
 const selectedSet = ref('')
 const depth = ref<'fast' | 'standard' | 'deep'>('standard')
@@ -65,7 +65,7 @@ const trend = computed<any>(() => {
 })
 
 async function load() {
-  if (!isAdmin.value) return
+  if (!canEvaluate.value) return
   loading.value = true
   try {
     const s = await evaluationApi.listSets()
@@ -93,7 +93,7 @@ async function loadCases() {
 
 watch([selectedSet, () => props.mode], () => {
   if (props.mode === 'sets') void loadCases()
-  if (isAdmin.value) {
+  if (canEvaluate.value) {
     const filter = props.mode === 'reports' && !selectedSet.value ? undefined : selectedSet.value
     void loadRuns(filter).catch(() => ElMessage.warning('评测记录加载失败'))
   }
@@ -203,7 +203,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div v-if="!isAdmin" class="page"><el-alert title="评测数据仅管理员可查看" type="info" :closable="false" /></div>
+  <div v-if="!canEvaluate" class="page"><el-alert title="当前没有已授权的评测知识库" type="info" :closable="false" /></div>
   <div v-else class="page" v-loading="loading">
     <div class="page-heading">
       <div><h1>{{ TITLES[props.mode][0] }}</h1><p>{{ TITLES[props.mode][1] }}</p></div>
@@ -287,7 +287,7 @@ onMounted(load)
         <el-form label-width="96px" label-position="left">
           <el-form-item label="名称"><el-input v-model="setDialog.name" /></el-form-item>
           <el-form-item label="覆盖知识库">
-            <KnowledgeSelect v-model="setDialog.kb_ids" multiple style="width: 100%" />
+            <KnowledgeSelect action="evaluate" v-model="setDialog.kb_ids" multiple style="width: 100%" />
           </el-form-item>
         </el-form>
         <template #footer>

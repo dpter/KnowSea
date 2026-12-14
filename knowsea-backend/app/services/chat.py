@@ -21,17 +21,30 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
 from app.core.config import settings
-from app.core.errors import BadRequestError
+from app.core.errors import BadRequestError, ForbiddenError
 from app.core.injection import detect, sanitize
 from app.core.logging_utils import safe_str
 from app.core.utils import Timer, new_id
-from app.db.models import ChatMessage, ChatSession, Chunk, Feedback
+from app.db.models import (
+    ChatMessage,
+    ChatSession,
+    Chunk,
+    Document,
+    Feedback,
+    MessageOrigin,
+    User,
+)
 from app.lm.llm import LLMError, complete_with_info, llm_available
 from app.lm.registry import resolve
 from app.schemas.chat import (
-    ChatRequest, ChatResponse, Citation, FeedbackCreate, TraceStep,
+    ChatRequest,
+    ChatResponse,
+    Citation,
+    FeedbackCreate,
+    TraceStep,
 )
 from app.schemas.retrieval import RetrievedChunk, SearchRequest
+from app.services import access as acl
 from app.services import retrieval_config
 from app.services.query_understanding import QueryPlan, understand
 from app.services.retrieval import retriever
@@ -81,13 +94,23 @@ def message_order(*, newest_first: bool = False):
     return tuple(key.desc() if newest_first else key.asc() for key in keys)
 
 
-def _load_history(db: Session, session_id: str | None, limit: int = 6) -> list[dict[str, str]]:
+def _load_history(db: Session, session_id: str | None, limit: int = 6, access=None) -> list[dict[str, str]]:
     if not session_id:
         return []
     rows = (db.query(ChatMessage)
             .filter(ChatMessage.session_id == session_id)
             .order_by(*message_order(newest_first=True))
             .limit(limit).all())
+    if access and 'tiers' in access.extra:
+        visible = acl.origins(db, access, [m.id for m in rows if m.role == 'assistant'])
+        echoes = [m.id for m in rows if m.role == 'assistant' and m.model == 'fallback-echo']
+        readable = acl.origins(db,access,echoes,'read')
+        for ident in echoes:
+            if ident not in readable:
+                visible.pop(ident,None)
+        allowed = {m.turn_no for m in rows if m.id in visible and m.turn_no is not None}
+        rows = [m for m in rows if m.turn_no in allowed]
+        access.extra['history_docs'] = {d for ids in visible.values() for d in ids}
     return [{"role": r.role, "content": r.content} for r in reversed(rows)]
 
 
@@ -235,7 +258,7 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
 
 def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -> ChatResponse:
     with Timer() as timer:
-        history = _load_history(db, request.session_id)
+        history = _load_history(db, request.session_id, access=access)
         db.rollback()  # 只读阶段结束，查询理解不占用请求连接
         plan: QueryPlan = understand(request.question, history)
 
@@ -335,6 +358,17 @@ def _persist(
 ) -> ChatResponse:
     """会话与消息落库；用户身份取自认证态，不接受客户端传入。"""
     latency_ms = timer.elapsed_ms
+    docs = {c.document_id for c in retrieved}
+    if access and 'tiers' in access.extra:
+        docs.update(access.extra.get('history_docs', set()))
+        fresh = acl.resolve(db,db.get(User,access.user_id,populate_existing=True))
+        if not docs.issubset(acl.visible_documents(db,fresh,docs)):
+            raise ForbiddenError('知识访问范围已变化，请重新提问')
+        if not docs.issubset(acl.visible_documents(db,fresh,docs,'read')):
+            citations, retrieved, trace = [], [], []
+            if model == 'fallback-echo':
+                refused, refuse_reason = True, '生成模型不可用'
+                answer = '生成模型暂不可用，请稍后重试。'
     session_id = request.session_id
     session = db.get(ChatSession, session_id) if session_id else None
     if session is None:
@@ -364,6 +398,9 @@ def _persist(
         trace=[step.model_dump() for step in trace],
         refuse_reason=refuse_reason,
     ))
+    if access and 'tiers' in access.extra:
+        db.add(MessageOrigin(message_id=assistant_id, user_id=access.user_id, document_ids=sorted(docs)))
+        acl.event(db,access.user_id,'chat.answer',assistant_id,documents=sorted(docs))
     if hit_ids:
         # 命中按检索结果（含拒答前的候选）去重，和消息原子提交。
         db.execute(update(Chunk).where(Chunk.id.in_(hit_ids))
@@ -403,6 +440,12 @@ def create_feedback(db: Session, payload: FeedbackCreate) -> Feedback:
                 ChatMessage.role == "user")) or question
         else:
             kb_id = message.session.kb_id
+        if not kb_id:
+            # 默认“全部知识库”查询以实际来源归队；跨库回答仍要逐一复核全部来源。
+            origin = db.get(MessageOrigin, message.id)
+            if origin and origin.document_ids:
+                kb_id = db.scalar(select(Document.kb_id).where(
+                    Document.id.in_(origin.document_ids)).order_by(Document.kb_id).limit(1))
     item = Feedback(
         id=new_id("fb"),
         source=payload.source,

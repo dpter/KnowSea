@@ -23,13 +23,15 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
+from app.core.errors import ForbiddenError
 from app.core.logging_utils import safe_str
-from app.db.models import EvaluationCase
+from app.db.models import EvaluationCase, User
 from app.lm.llm import LLMError, complete_json, llm_available
 from app.schemas.retrieval import SearchRequest, SearchResponse
+from app.services import retrieval_config
+from app.services.access import case_sources, eval_allowed, resolve
 from app.services.chat import answer_from_chunks, plan_refusal
 from app.services.query_understanding import QueryPlan, understand
-from app.services import retrieval_config
 from app.services.retrieval import retriever
 
 logger = logging.getLogger("knowsea.evaluation")
@@ -118,6 +120,14 @@ def evaluate_cases(
     details: list[dict[str, Any]] = []
 
     for index_done, case in enumerate(cases, start=1):
+        source_ids = []
+        if 'tiers' in access.extra:
+            with session_factory() as db:
+                access = resolve(db, db.get(User, access.user_id))
+                sources = case_sources(db, access, [case.id])
+                if not eval_allowed(access, kb_ids) or case.id not in sources:
+                    raise ForbiddenError()
+                source_ids = sources[case.id]
         expected = {str(x).strip() for x in (case.expected_docs or []) if x and str(x).strip()}
         plan = understand(case.question, []) if with_answer else QueryPlan(case.question, case.question)
         generation = plan_refusal(plan)
@@ -164,6 +174,7 @@ def evaluate_cases(
             "case_id": case.id,
             "question": case.question,
             "expected_docs": sorted(expected),
+            "document_ids": sorted({c.document_id for c in chunks}.union(source_ids)),
             "retrieved": [c.chunk_id for c in chunks],
             # 逐条明细用：实际召回的前几条和正确来源的最好排名，便于区分"没召回"与"排序靠后"
             "hits": [{"chunk_id": c.chunk_id, "document_title": c.document_title, "score": c.score}

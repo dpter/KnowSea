@@ -139,7 +139,7 @@ def seed_all(db: Session) -> None:
 def seed_users(db: Session) -> None:
     """幂等创建演示账号。
 
-    admin 可见全部；operator 只可见客服 FAQ 库与公开/内部密级，用于验证权限裁剪。
+    admin 迁移为超级管理员但无默认知识授权；operator 只可见客服 FAQ 库与公开/内部密级。
     口令仅用于本地演示，生产环境必须改掉。
     """
     from sqlalchemy import select

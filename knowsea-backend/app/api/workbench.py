@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import require_admin
+from app.api.deps import permission
 from app.core.auth import AccessScope
 from app.core.config import settings
 from app.db.base import get_db
@@ -19,7 +19,7 @@ router = APIRouter(prefix="/workbench", tags=["workbench"])
 @router.get("/overview", summary="核心看板指标")
 def overview(
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(require_admin),
+    scope: AccessScope = Depends(permission('overview')),
 ) -> dict:
     kb_count = db.scalar(func.count(KnowledgeBase.id)) or 0
     doc_count = db.scalar(func.count(Document.id)) or 0

@@ -1,20 +1,21 @@
 """反馈闭环接口：处理反馈、回流到评测集或重新入库文档，以及队列统计。
 
-列表与提交仍在 app.api.chat；这里的写操作仅限管理员。
+列表与提交仍在 app.api.chat；处理需要复核权限，回流还需具备目标操作权限。
 """
 from __future__ import annotations
 
 from typing import Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_scope, require_admin
+from app.api.deps import current_scope
 from app.core.auth import AccessScope
-from app.core.errors import BadRequestError, NotFoundError
+from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.db.base import get_db
-from app.db.models import Feedback, KnowledgeBase
+from app.db.models import EvaluationSet, Feedback, KnowledgeBase
+from app.services import access as acl
 from app.services import feedback_flow
 from app.services.ingest import process_document
 
@@ -55,8 +56,9 @@ def _visible_kb_ids(scope: AccessScope) -> list[str] | None:
 
 @router.get("/stats", summary="复核队列统计")
 def stats(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
-    names = {kb.id: kb.name for kb in db.query(KnowledgeBase).all()}
-    return {**feedback_flow.summary(db, _visible_kb_ids(scope)), "kb_names": names}
+    scope = acl.limited(scope,'review')
+    names = {kb.id: kb.name for kb in db.query(KnowledgeBase).all() if acl.can(scope,'review',kb.id)}
+    return {**feedback_flow.summary(db, _visible_kb_ids(scope),scope), "kb_names": names}
 
 
 @router.patch("/{feedback_id}", summary="处理反馈：分类、认领、回流或忽略")
@@ -65,15 +67,34 @@ def update(
     payload: FeedbackUpdate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(require_admin),
+    scope: AccessScope = Depends(current_scope),
 ):
     feedback = db.get(Feedback, feedback_id)
     if not feedback:
         raise NotFoundError("feedback", feedback_id)
+    if not scope.is_admin:
+        if not acl.reviewable(db,scope,[feedback]):
+            raise ForbiddenError()
+        if payload.backflow == 'evalset':
+            target = db.get(EvaluationSet,payload.set_id) if payload.set_id else None
+            if not target or not acl.eval_allowed(scope,target.kb_ids) or feedback.kb_id not in target.kb_ids:
+                raise ForbiddenError()
+            if feedback.message_id:
+                sources = acl.origins(db, scope, [feedback.message_id], 'evaluate')
+                if feedback.message_id not in sources:
+                    raise ForbiddenError()
+                kbs = acl.visible_documents(db, scope, sources[feedback.message_id], 'evaluate').values()
+                if not set(kbs).issubset(target.kb_ids):
+                    raise ForbiddenError('目标评测集需要包含全部来源知识库')
+        if payload.backflow == 'document':
+            ids = set(payload.document_ids or feedback_flow.cited_document_ids(db,feedback))
+            if ids - acl.visible_documents(db,scope,ids,'retry').keys():
+                raise ForbiddenError()
     if not any((payload.backflow, payload.status, payload.issue_type, payload.priority,
                 payload.resolution is not None)):
         raise BadRequestError("没有需要更新的内容", code="EMPTY_UPDATE")
-    pending = feedback_flow.apply_update(db, feedback, payload, scope.username or scope.user_id)
+    acl.event(db, scope.user_id, 'feedback.update', feedback_id, backflow=payload.backflow, status=payload.status)
+    pending = feedback_flow.apply_update(db, feedback, payload, scope.username or scope.user_id, actor=scope)
     for job_id, document_id in pending:
         background_tasks.add_task(process_document, job_id, document_id)
     db.refresh(feedback)

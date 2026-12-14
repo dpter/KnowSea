@@ -187,7 +187,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
       <el-form label-width="96px" label-position="left">
         <el-form-item label="名称"><el-input v-model="form.name" placeholder="例如：制度文件目录" /></el-form-item>
         <el-form-item label="同步到">
-          <KnowledgeSelect v-model="form.kb_id" :disabled="!!editing" style="width: 100%" active-only select-first />
+          <KnowledgeSelect action="connectors" v-model="form.kb_id" :disabled="!!editing" style="width: 100%" active-only select-first />
         </el-form-item>
         <el-form-item label="来源目录"><el-input v-model="form.path" placeholder="服务器上的文件夹路径，例如 D:\\docs\\policy" /></el-form-item>
         <el-form-item label="包含子目录"><el-switch v-model="form.recursive" /></el-form-item>

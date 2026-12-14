@@ -283,7 +283,7 @@ const activeQuestion = computed(() => {
         <span class="chat-title">对话工作台</span>
         <el-divider direction="vertical" />
         <span class="toolbar-label">知识库</span>
-        <KnowledgeSelect v-model="kb" :disabled="busy" size="default" style="width: 180px" active-only all-option />
+        <KnowledgeSelect action="ask" v-model="kb" :disabled="busy" size="default" style="width: 180px" active-only all-option />
         <el-tag v-if="apiOnline !== null" :type="apiOnline ? 'success' : 'danger'" effect="light" size="small" class="kb-status">
           {{ apiOnline ? '后端已连接' : '后端未连接' }}
         </el-tag>

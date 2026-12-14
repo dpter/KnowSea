@@ -5,10 +5,22 @@
 
 from fastapi import APIRouter
 
-from app.api import auth, chat, connectors, evaluation, feedback, knowledge, models, retrieval, workbench
+from app.api import (
+    access,
+    auth,
+    chat,
+    connectors,
+    evaluation,
+    feedback,
+    knowledge,
+    models,
+    retrieval,
+    workbench,
+)
 
 api_router = APIRouter()
 api_router.include_router(auth.router)
+api_router.include_router(access.router)
 api_router.include_router(models.router)
 api_router.include_router(workbench.router)
 api_router.include_router(knowledge.chunk_router)

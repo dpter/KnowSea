@@ -10,7 +10,17 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func,
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -431,3 +441,96 @@ class ModelChangeLog(TimestampMixin, Base):
     target: Mapped[str] = mapped_column(String(64), comment="变更对象：provider/instance/route")
     detail: Mapped[dict] = mapped_column(JSON, default=dict, comment="变更前后摘要，JSON对象")
     operator: Mapped[Optional[str]] = mapped_column(String(64), comment="操作人")
+
+# 权限表独立于原业务表，升级无需重写已有文档、向量或登录名。
+class DirectoryNode(TimestampMixin, Base):
+    __tablename__ = 'directory_nodes'
+    __table_args__ = (UniqueConstraint('kind', 'code'), TABLE_OPTIONS)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # org / group
+    name: Mapped[str] = mapped_column(String(80))
+    code: Mapped[str] = mapped_column(String(64))
+    parent_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    manager_id: Mapped[Optional[str]] = mapped_column(String(64))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    valid_to: Mapped[Optional[str]] = mapped_column(String(10))
+
+
+class MemberProfile(TimestampMixin, Base):
+    __tablename__ = 'member_profiles'
+    __table_args__ = TABLE_OPTIONS
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default='default')
+    position: Mapped[Optional[str]] = mapped_column(String(80))
+    employee_no: Mapped[Optional[str]] = mapped_column(String(64))
+    email: Mapped[Optional[str]] = mapped_column(String(160))
+    valid_to: Mapped[Optional[str]] = mapped_column(String(10))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class Membership(Base):
+    __tablename__ = 'memberships'
+    __table_args__ = TABLE_OPTIONS
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    main: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AccessRole(TimestampMixin, Base):
+    __tablename__ = 'access_roles'
+    __table_args__ = TABLE_OPTIONS
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    permissions: Mapped[list] = mapped_column(JSON, default=list)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class RoleBinding(Base):
+    __tablename__ = 'role_bindings'
+    __table_args__ = TABLE_OPTIONS
+    principal: Mapped[str] = mapped_column(String(90), primary_key=True)
+    role_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
+class ResourceGrant(TimestampMixin, Base):
+    __tablename__ = 'resource_grants'
+    __table_args__ = (UniqueConstraint('kb_id', 'principal'), TABLE_OPTIONS)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kb_id: Mapped[str] = mapped_column(String(64), index=True)
+    principal: Mapped[str] = mapped_column(String(90), index=True)
+    tier: Mapped[str] = mapped_column(String(12))
+    valid_to: Mapped[Optional[str]] = mapped_column(String(10))
+
+
+class DocumentPolicy(TimestampMixin, Base):
+    __tablename__ = 'document_policies'
+    __table_args__ = TABLE_OPTIONS
+    document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # 存在策略行即受限，即便名单为空也绝不能退回继承模式。
+    principals: Mapped[list] = mapped_column(JSON)
+
+
+class MessageOrigin(Base):
+    __tablename__ = 'message_origins'
+    __table_args__ = TABLE_OPTIONS
+    message_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    document_ids: Mapped[list] = mapped_column(JSON)
+
+
+class AccessEvent(TimestampMixin, Base):
+    __tablename__ = 'access_events'
+    __table_args__ = TABLE_OPTIONS
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor: Mapped[str] = mapped_column(String(64), index=True)
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    target: Mapped[str] = mapped_column(String(160))
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+
+class TaskAuthority(Base):
+    """同步任务与入库任务共享的提交身份；重试替换旧身份，恢复任务保留原身份。"""
+    __tablename__ = 'task_authorities'
+    __table_args__ = TABLE_OPTIONS
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(32))

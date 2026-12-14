@@ -6,10 +6,13 @@ import {
   Fold, Expand, Search, Bell, FullScreen, ArrowDown, SwitchButton,
   Setting, UserFilled, HomeFilled, Close
 } from '@element-plus/icons-vue'
-import { menuGroups, homePath, iconMap } from '@/data/menu'
+import { menuGroups, iconMap } from '@/data/menu'
 import { auth } from '@/stores/auth'
 import { checkBackend } from '@/api/client'
 
+import { landing, allowed } from '@/stores/navigation'
+const homePath = computed(landing)
+const assistant = ref(false)
 const route = useRoute()
 const router = useRouter()
 const collapsed = ref(false)
@@ -33,16 +36,18 @@ onBeforeUnmount(() => {
 })
 
 interface Tab { path: string; title: string }
-const tabs = ref<Tab[]>([{ path: homePath, title: '核心看板' }])
+const tabs = ref<Tab[]>([])
 
 const filteredGroups = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return menuGroups
+
   return menuGroups.map(g => ({
     ...g,
-    children: g.children.filter(sub =>
+    children: g.children.map(sub => ({ ...sub, pages: sub.pages.filter(p =>
+      (!assistant.value || sub.id === 'chat') && allowed(`/${g.id}/${sub.id}/${p.id}`))
+    })).filter(sub => sub.pages.length && (
       sub.title.toLowerCase().includes(kw) || sub.pages.some(p => p.title.toLowerCase().includes(kw))
-    ),
+    )),
   })).filter(g => g.children.length)
 })
 
@@ -60,6 +65,8 @@ const defaultOpeneds = computed(() => {
 
 watch(() => route.path, (path) => {
   if (path === '/login' || !route.meta.title) return
+  tabs.value = tabs.value.filter(tab => allowed(tab.path))
+  if (!path.startsWith('/scene/chat/')) assistant.value = false
   const title = String(route.meta.title)
   if (!tabs.value.some(t => t.path === path)) {
     tabs.value.push({ path, title })
@@ -99,7 +106,7 @@ async function logout() {
 function onCommand(cmd: string) {
   if (cmd === 'logout') logout()
   else if (cmd === 'settings') router.push('/system/settings/storage')
-  else if (cmd === 'profile') ElMessage.info('演示环境：账号 admin，角色 管理员')
+  else if (cmd === 'profile') ElMessage.info(`${auth.username.value} · 允许密级：${auth.user.value?.securityLevels?.join('、') || '未设置'}`)
 }
 </script>
 
@@ -145,7 +152,7 @@ function onCommand(cmd: string) {
       </div>
 
       <div v-if="!collapsed" class="aside-footer">
-        <span class="env-dot"></span> 演示环境 · V1.0 Demo
+        <span class="env-dot"></span> {{ auth.user.value?.displayName || auth.username.value }} · 已登录
       </div>
     </el-aside>
 
@@ -172,22 +179,20 @@ function onCommand(cmd: string) {
           <el-tooltip content="全屏" placement="bottom">
             <el-icon class="header-icon" @click="toggleFullscreen"><component :is="FullScreen" /></el-icon>
           </el-tooltip>
-          <el-tooltip content="4 条待办提醒" placement="bottom">
-            <div class="header-bell" @click="router.push('/overview/workbench/todos')">
-              <el-icon class="header-icon"><component :is="Bell" /></el-icon>
-              <span class="bell-dot">4</span>
-            </div>
-          </el-tooltip>
+          <el-button v-if="auth.can('ask') && homePath !== '/scene/chat/workbench'" text
+            @click="assistant = !assistant; go(assistant ? '/scene/chat/workbench' : homePath)">
+            {{ assistant ? '管理工作台' : '知识助手' }}
+          </el-button>
           <el-dropdown @command="onCommand" trigger="click">
             <div class="user-entry">
-              <div class="avatar">管</div>
+              <div class="avatar">{{ (auth.user.value?.displayName || auth.username.value).slice(0,1) }}</div>
               <span class="user-name">{{ auth.username.value }}</span>
               <el-icon><component :is="ArrowDown" /></el-icon>
             </div>
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="profile"><el-icon><component :is="UserFilled" /></el-icon> 个人信息</el-dropdown-item>
-                <el-dropdown-item command="settings"><el-icon><component :is="Setting" /></el-icon> 系统设置</el-dropdown-item>
+                <el-dropdown-item v-if="auth.isAdmin.value" command="settings"><el-icon><component :is="Setting" /></el-icon> 系统设置</el-dropdown-item>
                 <el-dropdown-item command="logout" divided><el-icon><component :is="SwitchButton" /></el-icon> 退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -197,7 +202,7 @@ function onCommand(cmd: string) {
 
       <div class="tab-bar">
         <div class="tab-list">
-          <div v-for="tab in tabs" :key="tab.path" class="tab-item" :class="{ active: route.path === tab.path }"
+          <div v-for="tab in tabs.filter(t => !assistant || t.path.startsWith('/scene/chat/'))" :key="tab.path" class="tab-item" :class="{ active: route.path === tab.path }"
             @click="go(tab.path)">
             <span>{{ tab.title }}</span>
             <el-icon v-if="tab.path !== homePath" class="tab-close" @click.stop="closeTab(tab.path)"><component :is="Close" /></el-icon>
@@ -207,7 +212,7 @@ function onCommand(cmd: string) {
 
       <el-main class="app-main">
         <router-view v-slot="{ Component }">
-          <component :is="Component" />
+          <component :is="Component" :key="route.path" />
         </router-view>
       </el-main>
     </el-container>

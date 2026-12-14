@@ -9,7 +9,7 @@ import type {
 } from './types'
 
 export const knowledgeApi = {
-  listKb: (params?: { keyword?: string; page?: number; size?: number; active_only?: 'true' }, signal?: AbortSignal) =>
+  listKb: (params?: { keyword?: string; page?: number; size?: number; active_only?: 'true'; action?: string }, signal?: AbortSignal) =>
     request<Page<KnowledgeBase>>('/knowledge-bases', { query: params, signal }),
 
   listWithCounts: (params: { keyword?: string; page: number; size: number }, signal?: AbortSignal) =>

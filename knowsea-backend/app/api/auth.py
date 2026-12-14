@@ -11,6 +11,7 @@ from app.core.errors import UnauthorizedError
 from app.core.utils import new_id
 from app.db.base import get_db
 from app.db.models import User
+from app.services.access import MINIMUM, can, event, resolve
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -20,7 +21,21 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-class LoginResponse(BaseModel):
+class Rights(BaseModel):
+    permissions: list[str]
+    roles: list[str]
+    resources: dict[str, list[str]]
+
+
+def rights(scope):
+    return dict(
+        permissions=scope.extra.get("permissions", ["*"] if scope.is_admin else ["ask", "read"]),
+        roles=scope.extra.get("roles", [scope.role]),
+        resources={k: [a for a in MINIMUM if can(scope, a, k)] for k in scope.kb_ids or []},
+    )
+
+
+class LoginResponse(Rights):
     token: str
     username: str
     display_name: str | None = None
@@ -29,7 +44,7 @@ class LoginResponse(BaseModel):
     security_levels: list[str] = Field(default_factory=list)
 
 
-class MeResponse(BaseModel):
+class MeResponse(Rights):
     user_id: str
     username: str
     role: str
@@ -46,15 +61,20 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     if not verify_password(payload.password, stored) or user is None or not user.is_active:
         raise UnauthorizedError("用户名或口令不正确")
 
-    token = issue_token({"sub": user.id, "name": user.username, "role": user.role})
-    return LoginResponse(
+    scope = resolve(db, user)
+    token = issue_token({"sub": user.id, "rev": scope.extra.get("revision")})
+    event(db, user.id, "login", user.username)
+    result = LoginResponse(
         token=token,
         username=user.username,
         display_name=user.display_name,
-        role=user.role,
-        kb_ids=[str(k) for k in (user.kb_ids or [])],
-        security_levels=[str(s) for s in (user.security_levels or [])],
+        role=scope.role,
+        kb_ids=scope.kb_ids or [],
+        security_levels=scope.security_levels or [],
+        **rights(scope),
     )
+    db.commit()
+    return result
 
 
 @router.get("/me", response_model=MeResponse, summary="当前身份与可见范围")
@@ -64,6 +84,7 @@ def me(scope: AccessScope = Depends(current_scope)):
         username=scope.username,
         role=scope.role,
         is_admin=scope.is_admin,
+        **rights(scope),
         kb_ids=scope.kb_ids or [],
         security_levels=scope.security_levels or [],
     )
@@ -80,4 +101,5 @@ def ensure_user(db: Session, username: str, password: str, **fields) -> User:
 
 def password_hash_of(password: str) -> str:
     from app.core.auth import hash_password
+
     return hash_password(password)

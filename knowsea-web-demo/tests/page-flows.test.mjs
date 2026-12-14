@@ -6,20 +6,21 @@ import * as vue from 'vue'
 import ts from 'typescript'
 
 // 用 Vue 自己的编译器和响应式状态执行页面 setup；不挂载 DOM，也不连接后台。
-function setupPage(t, name, api, props = {}, folder = 'views') {
+function setupPage(t, name, api, props = {}, folder = 'views', allowed = () => true) {
   const filename = `${name}.vue`
   const source = readFileSync(new URL(`../src/${folder}/${filename}`, import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename })
   const script = compileScript(descriptor, { id: name })
   const modules = {
-    vue: { ...vue, onMounted() {}, useModel: (props, key) => vue.toRef(props, key) },
+    vue: { ...vue, onMounted() {}, onBeforeUnmount() {}, useModel: (props, key) => vue.toRef(props, key) },
     'element-plus': {
       ElMessage: { info() {}, warning() {}, error: assert.fail, success() {} },
       ElMessageBox: { prompt: async () => ({ value: '  应为 500 元  ' }), confirm: async () => {} },
     },
     '@/components/KnowledgeSelect.vue': {},
     '@/api': api, '@/data/menu': {}, '@/api/client': {}, '@/api/urls': {},
-    '@/stores/auth': { auth: { isAdmin: vue.ref(true) } },
+    '@/api/access': {}, '@/data/pages/shared': { col: () => ({}) },
+    '@/stores/auth': { auth: { user: vue.ref(null), isAdmin: vue.ref(true), hasResource: allowed, can: allowed } },
     '@/composables/useEvaluationRuns': {
       useEvaluationRuns: () => ({ runs: vue.ref([]), refresh: async () => {}, track() {} }),
     },
@@ -211,4 +212,71 @@ test('知识库选择器分页保留已选项，重复请求合并，旧搜索�
   assert.equal(picker.options.value[0].id, 'kb101')
   assert.equal(picker.retained.value[0].id, 'kb1')
   assert.equal(picker.total.value, 101)
+})
+
+
+test('菜单与默认入口区分问答、阅读、复核和系统管理；系统身份不代替知识授权', () => {
+  const read = name => readFileSync(new URL(`../src/${name}.ts`, import.meta.url), 'utf8')
+  const menu = runModule(read('data/menu'), { '@element-plus/icons-vue': {} })
+  function navigation(permissions, resources, admin = false) {
+    return runModule(read('stores/navigation'), {
+      './auth': { auth: { isAdmin: vue.ref(admin) }, can: p => permissions.includes(p), hasResource: p => resources.includes(p) },
+      '@/data/menu': menu,
+    })
+  }
+  const ask = navigation(['ask'], ['ask'])
+  assert.equal(ask.landing(), '/scene/chat/workbench')
+  assert.deepEqual(menu.flatRoutes.filter(r => ask.allowed(r.path)).map(r => r.path), ['/scene/chat/workbench', '/scene/chat/history'])
+  const reader = navigation(['ask', 'read'], ['ask', 'read'])
+  assert.equal(reader.allowed('/scene/chat/library'), true)
+  assert.equal(reader.allowed('/data/knowledge/list'), false)
+  const review = navigation(['review'], ['review'])
+  assert.equal(review.landing(), '/evaluation/feedback/queue')
+  assert.equal(review.allowed('/evaluation/center/sets'), false)
+  const admin = navigation(['directory', 'audit', 'overview'], [], true)
+  assert.equal(admin.landing(), menu.homePath)
+  assert.equal(admin.allowed('/system/access/users'), true)
+  assert.equal(admin.allowed('/system/permissions/grants'), true)
+  assert.equal(admin.allowed('/scene/chat/library'), false)
+  assert.equal(admin.allowed('/data/sources/upload'), false)
+})
+
+test('仅复核人员不调用评测接口，回流选项只取当前库授权', async t => {
+  const chatApi = { listFeedback: async () => [], feedbackStats: async () => ({}) }
+  const row = { kb_id: 'A', feedback_type: 'correct' }
+  const page = setupPage(t, 'FeedbackFlowPage', { chatApi }, { mode: 'queue' }, 'views', p => p === 'review')
+  await page.load()
+  page.open(row)
+  assert.equal(page.dialog.action, 'manual')
+  assert.equal(page.canRetry.value, false)
+  const both = setupPage(t, 'FeedbackFlowPage', { chatApi }, { mode: 'queue' }, 'views', (_, kb) => kb === 'A')
+  both.sets.value = [{ id: 'a', kb_ids: ['A'] }, { id: 'b', kb_ids: ['B'] }]
+  both.open(row)
+  assert.equal(both.dialog.action, 'evalset')
+  assert.deepEqual(both.targets.value.map(s => s.id), ['a'])
+  both.open({ ...row, kb_id: 'B' })
+  assert.equal(both.dialog.action, 'manual')
+  assert.equal(both.dialog.set_id, '')
+})
+
+test('管理检索配置不要求评测权限，试搜另需阅读权限', async t => {
+  const retrievalApi = { configs: async () => [{ kb_id: 'A' }], depthOptions: async () => [] }
+  const page = setupPage(t, 'RetrievalConfigPage', { retrievalApi }, {}, 'views', p => p === 'manage')
+  await page.load()
+  assert.equal(page.canManage.value, true)
+  assert.equal(page.canPreview.value, false)
+  assert.equal(page.canEvaluate.value, false)
+})
+
+
+test('只有上传能力时不轮询任务或打开详情', async t => {
+  const documentApi = { upload: async () => ({ created: 1, failed: 0, rejected: 0, duplicated: 0,
+    items: [{ status: 'created', document_id: 'doc', job_id: 'job' }] }) }
+  const page = setupPage(t, 'UploadPage', { documentApi }, {}, 'views', p => p === 'edit')
+  page.kb.value = 'A'
+  page.handleChange(new File(['sample'], 'doc.txt'))
+  await page.startUpload()
+  assert.equal(page.queue.value[0].status, '已接收')
+  assert.equal(page.pollTimers.size, 0)
+  assert.equal(page.taskVisible.value, false)
 })

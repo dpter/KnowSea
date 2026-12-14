@@ -25,6 +25,7 @@ from app.db.leases import LeaseLost, deadline, heartbeat, now, renew
 from app.db.models import Connector, ConnectorSource, Document, KnowledgeBase, SyncRun
 from app.db.publication import connector_source_id
 from app.import_process.source import BUFFER_SIZE, stage_upload, supported_suffixes
+from app.services.access import authorize_task
 from app.services.ingest import enqueue, process_document
 
 logger = logging.getLogger("knowsea.connector")
@@ -122,7 +123,8 @@ def _ingest_file(db: Session, connector: Connector, run: SyncRun, path: Path, co
             db.add(ConnectorSource(id=key, target_id=document.id))
         else:
             source.target_id = document.id
-        job = enqueue(db, document, f"connector:{connector.name}")
+        actor = authorize_task(db,run.id,connector)
+        job = enqueue(db, document, f"connector:{connector.name}", actor=actor,action='connectors')
         db.commit()
         committed = True
     except IntegrityError:
@@ -161,6 +163,7 @@ def run_sync(connector_id: str, run_id: str) -> None:
         if connector is None or run is None:
             return
         try:
+            authorize_task(db,run.id,connector)
             files = scan(resolve_path(connector.path), connector.recursive)
             counts["scanned"] = len(files)
             for path in files:
@@ -227,15 +230,18 @@ def close_stale_runs(db: Session) -> int:
     return changed.rowcount
 
 
-def connector_stats(db: Session) -> dict:
+def connector_stats(db: Session, kb_ids=None) -> dict:
+    query = db.query(SyncRun)
+    if kb_ids is not None:
+        query = query.join(Connector, SyncRun.connector_id == Connector.id).filter(Connector.kb_id.in_(kb_ids))
     today = func.date(SyncRun.created_at)
-    runs = db.query(SyncRun).filter(today == func.date(func.now())).all()
+    runs = query.filter(today == func.date(func.now())).all()
     return {
         "runs_today": len(runs),
         "created_today": sum(r.created for r in runs),
         "updated_today": sum(r.updated for r in runs),
         "failed_today": sum(1 for r in runs if r.status == "failed"),
-        "running": sum(1 for r in db.query(SyncRun).filter(SyncRun.status == "running").all()),
+        "running": sum(1 for r in query.filter(SyncRun.status == "running").all()),
     }
 
 

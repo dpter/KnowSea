@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { chatApi, evaluationApi } from '@/api'
+import { auth } from '@/stores/auth'
 import type { EvalSetDetail, FeedbackDetail, FeedbackStats } from '@/api/types'
 
 const props = defineProps<{ mode: 'queue' | 'calibrate' | 'backflow' }>()
@@ -32,6 +33,9 @@ const dialog = reactive({
   set_id: '', expected_answer: '', should_refuse: false, resolution: '',
 })
 
+const canEvaluate = computed(() => !!dialog.row?.kb_id && auth.can('evaluate', dialog.row.kb_id))
+const canRetry = computed(() => !!dialog.row?.kb_id && auth.can('retry', dialog.row.kb_id))
+const targets = computed(() => canEvaluate.value ? sets.value.filter(s => s.kb_ids.includes(dialog.row!.kb_id!)) : [])
 const list = computed(() => {
   if (props.mode === 'queue') return items.value.filter(f => f.status === 'pending' || f.status === 'processing')
   if (props.mode === 'backflow') return items.value.filter(f => f.status === 'backflowed')
@@ -43,7 +47,8 @@ const fmt = (v?: string | null) => v ? new Date(v).toLocaleString('zh-CN', { hou
 async function load() {
   loading.value = true
   try {
-    const [f, s, e] = await Promise.all([chatApi.listFeedback(), chatApi.feedbackStats(), evaluationApi.listSets()])
+    const [f, s, e] = await Promise.all([chatApi.listFeedback(), chatApi.feedbackStats(),
+      auth.hasResource('evaluate') ? evaluationApi.listSets() : []])
     items.value = f
     stats.value = s
     sets.value = e
@@ -55,10 +60,12 @@ async function load() {
 }
 
 function open(row: FeedbackDetail) {
+  dialog.row = row
+  const target = targets.value.find(s => s.kb_ids.length === 1)
   Object.assign(dialog, {
-    visible: true, row, issue_type: row.issue_type || '', priority: row.priority,
-    action: row.feedback_type === 'correct' || row.feedback_type === 'miss' ? 'evalset' : 'manual',
-    set_id: sets.value.find(s => s.kb_ids.length === 1 && s.kb_ids[0] === row.kb_id)?.id || '',
+    visible: true, issue_type: row.issue_type || '', priority: row.priority,
+    action: targets.value.length && (row.feedback_type === 'correct' || row.feedback_type === 'miss') ? 'evalset' : 'manual',
+    set_id: target?.id || '',
     expected_answer: '', should_refuse: false, resolution: row.resolution || '',
   })
 }
@@ -222,8 +229,8 @@ onMounted(load)
           </el-form-item>
           <el-form-item label="回流动作">
             <el-radio-group v-model="dialog.action" class="actions">
-              <el-radio value="evalset">转为评测题目</el-radio>
-              <el-radio value="document" :disabled="!dialog.row.citations.length">重新入库引用的文档</el-radio>
+              <el-radio v-if="canEvaluate" value="evalset" :disabled="!targets.length">转为评测题目</el-radio>
+              <el-radio v-if="canRetry" value="document" :disabled="!dialog.row.citations.length">重新入库引用的文档</el-radio>
               <el-radio value="manual">线下已处理，仅记录</el-radio>
               <el-radio value="ignore">忽略</el-radio>
             </el-radio-group>
@@ -231,7 +238,7 @@ onMounted(load)
           <template v-if="dialog.action === 'evalset'">
             <el-form-item label="目标评测集">
               <el-select v-model="dialog.set_id" style="width: 100%">
-                <el-option v-for="s in sets" :key="s.id" :label="s.name" :value="s.id" />
+                <el-option v-for="s in targets" :key="s.id" :label="s.name" :value="s.id" />
               </el-select>
             </el-form-item>
             <el-form-item v-if="!dialog.should_refuse" label="正确答案" :required="dialog.row.feedback_type === 'correct'">

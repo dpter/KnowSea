@@ -11,7 +11,7 @@ const route = useRoute()
 const formRef = ref()
 const loading = ref(false)
 const showPwd = ref(false)
-const form = reactive({ username: 'admin', password: 'admin', remember: true })
+const form = reactive({ username: localStorage.getItem('knowsea_account') || '', password: '', remember: true })
 
 const rules = {
   username: [{ required: true, message: '请输入账号', trigger: 'blur' }],
@@ -20,10 +20,12 @@ const rules = {
 
 function handleLogin() {
   formRef.value?.validate(async (valid: boolean) => {
-    if (!valid) return
+    if (!valid || loading.value) return
     loading.value = true
     try {
       await auth.login(form.username, form.password)
+      if(form.remember) localStorage.setItem('knowsea_account',form.username)
+      else localStorage.removeItem('knowsea_account')
       ElMessage.success('登录成功，欢迎使用知海 KnowSea')
       const redirect = route.query.redirect as string
       router.push(redirect && redirect.startsWith('/') ? redirect : homePath)
@@ -69,7 +71,7 @@ function handleLogin() {
           </el-form-item>
           <el-form-item label="密码" prop="password">
             <el-input v-model="form.password" :type="showPwd ? 'text' : 'password'" placeholder="请输入密码"
-              autocomplete="current-password" @keyup.enter="handleLogin">
+              autocomplete="current-password">
               <template #prefix><el-icon><component :is="Lock" /></el-icon></template>
               <template #suffix>
                 <el-icon class="pwd-eye" @click="showPwd = !showPwd"><component :is="showPwd ? Hide : View" /></el-icon>
@@ -78,15 +80,15 @@ function handleLogin() {
           </el-form-item>
           <div class="login-options">
             <el-checkbox v-model="form.remember">记住账号</el-checkbox>
-            <el-link type="primary" underline="never">忘记密码？</el-link>
+            <el-link type="primary" underline="never" @click="ElMessage.info('请联系组织管理员重置登录密码')">忘记密码？</el-link>
           </div>
           <el-button type="primary" class="login-btn" :loading="loading" @click="handleLogin">
             登 录 <el-icon><component :is="ArrowRight" /></el-icon>
           </el-button>
         </el-form>
         <div class="demo-tip">
-          <el-tag type="info" effect="light">演示账号</el-tag>
-          <span>admin / admin（全部权限）· operator / operator123（仅客服库，用于验证权限裁剪）</span>
+          <el-tag type="info" effect="light">企业账号</el-tag>
+          <span>请使用企业分配的账号登录，如需开通权限请联系管理员。</span>
         </div>
       </div>
     </div>

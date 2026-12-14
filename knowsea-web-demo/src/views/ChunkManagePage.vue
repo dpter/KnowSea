@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { auth } from '@/stores/auth'
 import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
@@ -167,7 +168,7 @@ onMounted(() => {
         </el-table-column>
         <el-table-column label="操作" width="80" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" :disabled="row.vector_status !== 'ready'"
+            <el-button v-if="auth.can('chunk',row.kb_id)" link type="primary" size="small" :disabled="row.vector_status !== 'ready'"
               @click="openEditor(row)">编辑</el-button>
           </template>
         </el-table-column>

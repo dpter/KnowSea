@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_scope, require_admin
+from app.api.deps import current_scope, permission
 from app.core.auth import AccessScope
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.core.secrets import encrypt
@@ -23,6 +23,14 @@ from app.core.utils import new_id
 from app.db.base import get_db
 from app.db.models import ModelChangeLog, ModelInstance, ModelProvider, ModelRoute
 from app.lm import registry
+from app.services.access import require
+
+
+def model_reader(scope=Depends(current_scope)):
+    if 'tiers' in scope.extra:
+        require(scope,'models')
+    return scope
+
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -129,14 +137,14 @@ def _route_out(route: ModelRoute, names: dict[str, str]) -> dict:
 # ---------- 提供方 ----------
 
 @router.get("/providers", summary="提供方列表")
-def list_providers(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+def list_providers(db: Session = Depends(get_db), scope: AccessScope = Depends(model_reader)):
     rows = db.scalars(select(ModelProvider).order_by(ModelProvider.created_at)).all()
     return [_provider_out(p) for p in rows]
 
 
 @router.post("/providers", status_code=201, summary="新增提供方")
 def create_provider(payload: ProviderPayload, db: Session = Depends(get_db),
-                    scope: AccessScope = Depends(require_admin)):
+                    scope: AccessScope = Depends(permission('models'))):
     provider = ModelProvider(
         id=new_id("mp"), name=payload.name, kind=payload.kind, base_url=payload.base_url.rstrip("/"),
         api_key_env=payload.api_key_env or None,
@@ -152,7 +160,7 @@ def create_provider(payload: ProviderPayload, db: Session = Depends(get_db),
 
 @router.patch("/providers/{provider_id}", summary="修改提供方")
 def update_provider(provider_id: str, payload: ProviderPatch, db: Session = Depends(get_db),
-                    scope: AccessScope = Depends(require_admin)):
+                    scope: AccessScope = Depends(permission('models'))):
     provider = db.get(ModelProvider, provider_id)
     if not provider:
         raise NotFoundError("model_provider", provider_id)
@@ -170,7 +178,7 @@ def update_provider(provider_id: str, payload: ProviderPatch, db: Session = Depe
 
 @router.delete("/providers/{provider_id}", summary="删除提供方")
 def delete_provider(provider_id: str, db: Session = Depends(get_db),
-                    scope: AccessScope = Depends(require_admin)):
+                    scope: AccessScope = Depends(permission('models'))):
     provider = db.get(ModelProvider, provider_id)
     if not provider:
         raise NotFoundError("model_provider", provider_id)
@@ -187,7 +195,7 @@ def delete_provider(provider_id: str, db: Session = Depends(get_db),
 
 @router.get("/instances", summary="模型实例列表")
 def list_instances(capability: str | None = Query(None), db: Session = Depends(get_db),
-                   scope: AccessScope = Depends(current_scope)):
+                   scope: AccessScope = Depends(model_reader)):
     stmt = select(ModelInstance).order_by(ModelInstance.created_at)
     if capability:
         stmt = stmt.where(ModelInstance.capability == capability)
@@ -199,7 +207,7 @@ def list_instances(capability: str | None = Query(None), db: Session = Depends(g
 
 @router.post("/instances", status_code=201, summary="新增模型实例")
 def create_instance(payload: InstancePayload, db: Session = Depends(get_db),
-                    scope: AccessScope = Depends(require_admin)):
+                    scope: AccessScope = Depends(permission('models'))):
     provider = db.get(ModelProvider, payload.provider_id)
     if not provider:
         raise NotFoundError("model_provider", payload.provider_id)
@@ -219,7 +227,7 @@ def create_instance(payload: InstancePayload, db: Session = Depends(get_db),
 
 @router.patch("/instances/{instance_id}", summary="修改模型实例")
 def update_instance(instance_id: str, payload: InstancePatch, db: Session = Depends(get_db),
-                    scope: AccessScope = Depends(require_admin)):
+                    scope: AccessScope = Depends(permission('models'))):
     instance = db.get(ModelInstance, instance_id)
     if not instance:
         raise NotFoundError("model_instance", instance_id)
@@ -233,7 +241,7 @@ def update_instance(instance_id: str, payload: InstancePatch, db: Session = Depe
 
 @router.delete("/instances/{instance_id}", summary="删除模型实例")
 def delete_instance(instance_id: str, db: Session = Depends(get_db),
-                    scope: AccessScope = Depends(require_admin)):
+                    scope: AccessScope = Depends(permission('models'))):
     instance = db.get(ModelInstance, instance_id)
     if not instance:
         raise NotFoundError("model_instance", instance_id)
@@ -250,7 +258,7 @@ def delete_instance(instance_id: str, db: Session = Depends(get_db),
 
 @router.post("/instances/{instance_id}/test", summary="连通性测试")
 def test_instance(instance_id: str, db: Session = Depends(get_db),
-                  scope: AccessScope = Depends(require_admin)):
+                  scope: AccessScope = Depends(permission('models'))):
     """发一句最短的提示验证端点可用；失败时给出原因，不抛异常。"""
     instance = db.get(ModelInstance, instance_id)
     if not instance:
@@ -308,7 +316,7 @@ def test_instance(instance_id: str, db: Session = Depends(get_db),
 # ---------- 场景路由 ----------
 
 @router.get("/routes", summary="场景路由")
-def list_routes(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+def list_routes(db: Session = Depends(get_db), scope: AccessScope = Depends(model_reader)):
     routes = {r.scene: r for r in db.scalars(select(ModelRoute)).all()}
     names = {i.id: i.name for i in db.scalars(select(ModelInstance)).all()}
     result = []
@@ -330,7 +338,7 @@ def list_routes(db: Session = Depends(get_db), scope: AccessScope = Depends(curr
 
 @router.put("/routes", summary="设置场景路由")
 def set_route(payload: RoutePayload, db: Session = Depends(get_db),
-              scope: AccessScope = Depends(require_admin)):
+              scope: AccessScope = Depends(permission('models'))):
     if payload.scene not in registry.SCENES:
         raise BadRequestError(f"未知场景：{payload.scene}", code="UNKNOWN_SCENE")
     for instance_id in (payload.instance_id, payload.fallback_instance_id):
@@ -359,7 +367,7 @@ def set_route(payload: RoutePayload, db: Session = Depends(get_db),
 
 @router.get("/changes", summary="模型变更记录")
 def list_changes(limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db),
-                 scope: AccessScope = Depends(current_scope)):
+                 scope: AccessScope = Depends(model_reader)):
     rows = db.scalars(select(ModelChangeLog).order_by(ModelChangeLog.created_at.desc()).limit(limit)).all()
     return [{
         "id": r.id, "scene": r.scene, "scene_label": registry.SCENES.get(r.scene or "", ""),

@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]  # knowsea-backend/
@@ -199,6 +200,7 @@ class Settings(BaseSettings):
     # ---- 鉴权与权限 ----
     # 关闭后所有接口匿名可访问，仅用于本地调试
     auth_enabled: bool = True
+    bootstrap_admin_password: SecretStr | None = None
     auth_token_secret: str = ""
     auth_token_ttl_hours: int = 24
     # 鉴权服务异常时必须 fail closed（拒绝访问），不能放开检索

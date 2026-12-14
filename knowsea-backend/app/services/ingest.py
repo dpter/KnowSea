@@ -17,11 +17,12 @@ from app.db.models import Chunk, Document, IngestJob
 from app.db.publication import check_connector_target
 from app.import_process.main_graph import ImportRun, WorkflowError, build_import_graph
 from app.import_process.run_log import append_run_log, emit_run_log
+from app.services.access import authorize_task, bind_task
 
 logger = logging.getLogger("knowsea.ingest")
 
 
-def enqueue(db: Session, document: Document, operator: str | None, job: IngestJob | None = None) -> IngestJob:
+def enqueue(db: Session, document: Document, operator: str | None, job: IngestJob | None = None, *, actor=None, action='retry') -> IngestJob:
     """Reserve one job per document; commit is the caller's responsibility."""
     db.flush()
     check_connector_target(db, document)
@@ -43,6 +44,7 @@ def enqueue(db: Session, document: Document, operator: str | None, job: IngestJo
                 error_code=None, error_message=None, duration_ms=0, stage_history=None, run_logs=None))
         if changed.rowcount != 1:
             raise ConflictError("只有失败或已取消的任务可以重试", code="JOB_NOT_RETRYABLE")
+    bind_task(db,job.id,actor,action)
     return job
 
 
@@ -76,6 +78,7 @@ def process_document(job_id: str, document_id: str) -> None:
             if not job or job.execution_id != execution_id:
                 return
             try:
+                authorize_task(db,job.id,doc)
                 run = ImportRun(db, doc, job, started)
                 with heartbeat(SessionLocal, IngestJob, job_id, execution_id):
                     build_import_graph(run).invoke({})

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_scope, require_admin
+from app.api.deps import current_scope
 from app.core.auth import AccessScope
 from app.core.errors import NotFoundError
 from app.core.utils import new_id
@@ -12,6 +12,7 @@ from app.db.base import get_db
 from app.db.models import KnowledgeBase, RetrievalConfig
 from app.schemas.retrieval import SearchRequest, SearchResponse
 from app.services import retrieval_config
+from app.services.access import event, limited, require
 from app.services.retrieval import retriever
 
 router = APIRouter(prefix="/retrieval", tags=["retrieval"])
@@ -24,7 +25,10 @@ def search(
     scope: AccessScope = Depends(current_scope),
 ):
     # 权限范围由认证态决定，检索阶段即生效
-    return retriever.search(db, payload, access=scope)
+    result = retriever.search(db, payload, access=limited(scope))
+    event(db,scope.user_id,'retrieval.search','search',documents=sorted({c.document_id for c in result.chunks}))
+    db.commit()
+    return result
 
 
 # ---------- 检索策略配置 ----------
@@ -51,6 +55,7 @@ def _config_item(kb: KnowledgeBase, row: RetrievalConfig | None) -> dict:
 
 @router.get("/config", summary="检索策略列表")
 def list_configs(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+    scope = limited(scope, 'manage')
     query = db.query(KnowledgeBase, RetrievalConfig).outerjoin(
         RetrievalConfig, RetrievalConfig.kb_id == KnowledgeBase.id)
     if scope.kb_ids is not None and not scope.is_admin:
@@ -65,7 +70,8 @@ def config_options(scope: AccessScope = Depends(current_scope)):
 
 @router.put("/config", summary="保存检索策略")
 def save_config(payload: RetrievalConfigPayload, db: Session = Depends(get_db),
-                scope: AccessScope = Depends(require_admin)):
+                scope: AccessScope = Depends(current_scope)):
+    require(scope,'manage',payload.kb_id)
     kb = db.get(KnowledgeBase, payload.kb_id)
     if kb is None:
         raise NotFoundError("knowledge_base", payload.kb_id)
@@ -85,6 +91,8 @@ def save_config(payload: RetrievalConfigPayload, db: Session = Depends(get_db),
 def preview(payload: PreviewPayload, db: Session = Depends(get_db),
             scope: AccessScope = Depends(current_scope)):
     """用指定档位跑一次真实检索，让人检查切块与命中轨迹。不落库、不调大模型。"""
+    require(scope,'manage',payload.kb_id)
+    require(scope,'read',payload.kb_id)
     config = retrieval_config.resolve(payload.kb_id, db, depth=payload.depth)
     request = retrieval_config.apply_to_search(config, SearchRequest(
         query=payload.query, knowledge_base_ids=[payload.kb_id]))

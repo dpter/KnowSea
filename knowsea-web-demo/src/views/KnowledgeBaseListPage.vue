@@ -18,7 +18,7 @@ let controller: AbortController | undefined
 let disposed = false
 
 const editor = reactive({
-  open: false, id: '', name: '', domain: '', description: '', visibility: '全公司',
+  open: false, id: '', name: '', domain: '', description: '', visibility: '私有',
   saving: false, error: '',
 })
 
@@ -68,7 +68,7 @@ function changePage(next: number) {
 function openEditor(row?: KnowledgeBaseListItem) {
   Object.assign(editor, {
     open: true, id: row?.id || '', name: row?.name || '', domain: row?.domain || '',
-    description: row?.description || '', visibility: row?.visibility ?? '全公司', error: '',
+    description: row?.description || '', visibility: row?.visibility ?? '私有', error: '',
   })
 }
 
@@ -88,6 +88,7 @@ async function save() {
   try {
     if (id) await knowledgeApi.updateKb(id, body)
     else await knowledgeApi.createKb(body)
+    if (!id) await auth.refresh()
     if (disposed) return
     editor.open = false
     ElMessage.success(id ? '知识库已更新' : '知识库已创建')
@@ -115,7 +116,7 @@ onScopeDispose(() => { disposed = true; controller?.abort() })
         <h1>知识库列表</h1>
         <p>按业务域管理知识库。文档数和已发布切片数只统计当前账号可见的内容。</p>
       </div>
-      <el-button v-if="isAdmin" type="primary" @click="openEditor()">新建知识库</el-button>
+      <el-button v-if="auth.can('create')" type="primary" @click="openEditor()">新建知识库</el-button>
     </div>
 
     <el-card class="section-card" shadow="never" v-loading="loading">
@@ -142,7 +143,7 @@ onScopeDispose(() => { disposed = true; controller?.abort() })
           <el-table-column label="关联模型" min-width="155" show-overflow-tooltip>
             <template #default="{ row }">{{ [row.llm_model, row.embedding_model, row.rerank_model].filter(Boolean).join(' / ') || '—' }}</template>
           </el-table-column>
-          <el-table-column prop="visibility" label="可见范围说明" min-width="120" show-overflow-tooltip />
+          <el-table-column prop="visibility" label="授权范围" min-width="120" show-overflow-tooltip />
           <el-table-column label="状态" width="85">
             <template #default="{ row }">
               <el-tag size="small" :type="row.status === 'active' ? 'success' : 'info'">
@@ -153,8 +154,11 @@ onScopeDispose(() => { disposed = true; controller?.abort() })
           <el-table-column label="创建人" width="105" show-overflow-tooltip>
             <template #default="{ row }">{{ row.owner || '—' }}</template>
           </el-table-column>
-          <el-table-column v-if="isAdmin" label="操作" width="80">
-            <template #default="{ row }"><el-button link type="primary" @click="openEditor(row)">编辑</el-button></template>
+          <el-table-column v-if="isAdmin || auth.hasResource('manage')" label="操作" width="120">
+            <template #default="{ row }"><template v-if="auth.can('manage', row.id)">
+              <el-button link type="primary" @click="openEditor(row)">编辑</el-button>
+              <el-button link type="primary" @click="$router.push({path:'/system/permissions/grants', query:{kb:row.id}})">授权</el-button>
+            </template></template>
           </el-table-column>
         </el-table>
         <el-pagination class="pagination" background layout="total, prev, pager, next"
@@ -169,10 +173,7 @@ onScopeDispose(() => { disposed = true; controller?.abort() })
       <el-form label-position="top" :disabled="editor.saving" @submit.prevent="save">
         <el-form-item label="知识库名称" required><el-input v-model="editor.name" maxlength="128" /></el-form-item>
         <el-form-item label="业务域"><el-input v-model="editor.domain" maxlength="64" /></el-form-item>
-        <el-form-item label="可见范围说明" required>
-          <el-input v-model="editor.visibility" maxlength="64" />
-          <small>仅作说明；不会修改账号权限或文档密级。</small>
-        </el-form-item>
+        <el-alert :closable="false" type="info" :title="editor.id ? '请在知识授权中修改可见范围。' : '新建知识库默认为私有，创建后可授权给部门、用户组或个人。'" />
         <el-form-item label="描述"><el-input v-model="editor.description" type="textarea" :rows="3" /></el-form-item>
       </el-form>
       <template #footer>

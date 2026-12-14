@@ -7,7 +7,6 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from app.schemas.common import ORMModel
 
-
 KnowledgeBaseName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 KnowledgeBaseVisibility = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
@@ -16,7 +15,7 @@ class KnowledgeBaseBase(BaseModel):
     name: str
     domain: Optional[str] = None
     description: Optional[str] = None
-    visibility: str = "全公司"
+    visibility: str = "私有"
     embedding_model: Optional[str] = None
     rerank_model: Optional[str] = None
     llm_model: Optional[str] = None
@@ -26,7 +25,7 @@ class KnowledgeBaseBase(BaseModel):
 class KnowledgeBaseCreate(KnowledgeBaseBase):
     name: KnowledgeBaseName
     domain: Optional[str] = Field(default=None, max_length=64)
-    visibility: KnowledgeBaseVisibility = "全公司"
+    visibility: KnowledgeBaseVisibility = "私有"
     id: Optional[str] = Field(default=None, description="不传则自动生成 kb-xxxx")
 
 

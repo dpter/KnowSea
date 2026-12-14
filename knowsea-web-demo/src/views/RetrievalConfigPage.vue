@@ -13,10 +13,12 @@ const configs = ref<RetrievalConfigItem[]>([])
 const options = ref<RetrievalDepth[]>([])
 const sets = ref<EvaluationSetItem[]>([])
 const { runs, refresh: loadRuns, track, pollingError } = useEvaluationRuns()
-const isAdmin = auth.isAdmin
 const hasPendingRun = computed(() => runs.value.some(isPendingEvaluation))
 
 const kbId = ref('')
+const canManage = computed(() => !!kbId.value && auth.can('manage', kbId.value))
+const canEvaluate = computed(() => !!kbId.value && auth.can('evaluate', kbId.value))
+const canPreview = computed(() => canManage.value && auth.can('read', kbId.value))
 const draftDepth = ref<'fast' | 'standard' | 'deep'>('standard')
 const previewQuery = ref('工单超时如何升级处理？')
 const previewResult = ref<SearchResult | null>(null)
@@ -30,14 +32,15 @@ const displayedOptions = computed(() => options.value.map(option =>
   current.value?.depth === option.depth ? current.value : option))
 const selectedOption = computed(() => displayedOptions.value.find(o => o.depth === draftDepth.value))
 // 跨库评测不代表当前库的配置效果，只匹配当前库专用的评测集。
-const evalSet = computed(() => sets.value.find(s => s.kb_ids?.length === 1 && s.kb_ids[0] === kbId.value))
+const evalSet = computed(() => canEvaluate.value
+  ? sets.value.find(s => s.kb_ids?.length === 1 && s.kb_ids[0] === kbId.value) : undefined)
 const changed = computed(() => !!current.value && current.value.depth !== draftDepth.value)
 
 async function load() {
   loading.value = true
   try {
     const [c, o, s] = await Promise.all([
-      retrievalApi.configs(), retrievalApi.depthOptions(), isAdmin.value ? evaluationApi.listSets() : [],
+      retrievalApi.configs(), retrievalApi.depthOptions(), auth.hasResource('evaluate') ? evaluationApi.listSets() : [],
     ])
     configs.value = c
     options.value = o
@@ -53,7 +56,7 @@ async function load() {
 watch(() => evalSet.value?.id, async id => {
   try { await loadRuns(id || '') }
   catch (e: any) { ElMessage.error(`加载评测记录失败：${e?.message || '未知错误'}`) }
-}, { immediate: true })
+})
 
 watch([kbId, draftDepth, previewQuery], () => {
   ++previewSeq
@@ -68,7 +71,7 @@ function selectKb(id: string) {
 
 async function save() {
   if (!changed.value) { ElMessage.info('档位没有变化'); return }
-  if (saving.value) return
+  if (!canManage.value || saving.value) return
   const payload = { kb_id: kbId.value, depth: draftDepth.value }
   try {
     await ElMessageBox.confirm(
@@ -90,7 +93,7 @@ async function save() {
 }
 
 async function preview() {
-  if (!kbId.value || previewing.value) return
+  if (!canPreview.value || previewing.value) return
   if (!previewQuery.value.trim()) { ElMessage.warning('请输入试搜问题'); return }
   const seq = ++previewSeq
   previewing.value = true
@@ -175,14 +178,14 @@ onMounted(load)
         </div>
       </div>
       <div class="save-row">
-        <el-button v-if="isAdmin" type="primary" :disabled="!changed" :loading="saving" @click="save">保存并生效</el-button>
-        <span v-if="!isAdmin" class="muted">可试搜不同档位，保存配置需要管理员权限</span>
+        <el-button v-if="canManage" type="primary" :disabled="!changed" :loading="saving" @click="save">保存并生效</el-button>
+        <span v-if="!canManage" class="muted">保存配置需要当前库的管理权限</span>
         <span v-else-if="changed" class="warn">有未保存的变更</span>
         <span v-else class="muted">与当前配置一致</span>
       </div>
     </el-card>
 
-    <el-card class="section-card" shadow="never">
+    <el-card v-if="canPreview" class="section-card" shadow="never">
       <template #header>
         <div class="card-head">
           <span class="section-title">试搜检查</span>
@@ -214,7 +217,7 @@ onMounted(load)
       <div v-else class="empty">输入问题并点"试搜"，查看实际会进入答案的证据</div>
     </el-card>
 
-    <el-card v-if="isAdmin" class="section-card" shadow="never">
+    <el-card v-if="canEvaluate" class="section-card" shadow="never">
       <template #header>
         <div class="card-head">
           <span class="section-title">评测验证</span>

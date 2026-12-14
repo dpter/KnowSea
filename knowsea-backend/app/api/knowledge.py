@@ -8,7 +8,16 @@ from datetime import date, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Query,
+    Response,
+    UploadFile,
+)
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -17,12 +26,29 @@ from app.api.deps import current_scope
 from app.clients.minio_client import read_object_from_minio
 from app.core.auth import AccessScope
 from app.core.config import settings
-from app.core.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError
+from app.core.errors import (
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+)
 from app.core.utils import new_id
 from app.db.base import get_db
-from app.db.models import Chunk, Document, IngestJob, KnowledgeBase
+from app.db.models import (
+    Chunk,
+    Document,
+    DocumentPolicy,
+    IngestJob,
+    KnowledgeBase,
+    ResourceGrant,
+)
 from app.db.publication import published_chunk
-from app.import_process.source import BUFFER_SIZE, managed_path, stage_upload, supported_suffixes
+from app.import_process.source import (
+    BUFFER_SIZE,
+    managed_path,
+    stage_upload,
+    supported_suffixes,
+)
 from app.schemas.common import Page
 from app.schemas.knowledge import (
     ChunkOut,
@@ -38,6 +64,17 @@ from app.schemas.knowledge import (
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
     RecentUploadOut,
+)
+from app.services.access import (
+    LEVELS,
+    MINIMUM,
+    conditions,
+    event,
+    limited,
+    operational_kbs,
+    published_document,
+    require,
+    visibility_labels,
 )
 from app.services.chunk_edit import update_chunk
 from app.services.ingest import enqueue, process_document
@@ -75,25 +112,26 @@ def _load_document(db: Session, scope: AccessScope, document_id: str) -> Documen
     if not doc:
         raise NotFoundError("document", document_id)
     _assert_kb(scope, doc.kb_id)
+    require(scope, 'read', doc.kb_id)
     _assert_level(scope, doc)
+    if 'tiers' in scope.extra and not db.scalar(select(Document.id).where(Document.id==doc.id,*conditions(scope))):
+        raise ForbiddenError('文档访问受限')
     return doc
 
 
 def _apply_scope(stmt, scope: AccessScope, kb_column=Document.kb_id):
-    """把访问范围下推到 SQL：知识库 + 密级 + 部门，三者必须一起下推。
+    if kb_column is Chunk.kb_id:
+        stmt = stmt.where(Chunk.kb_id == Document.kb_id)
+        if 'tiers' in scope.extra:
+            operators = operational_kbs(scope, scope.kb_ids)
+            stmt = stmt.where(or_(Document.kb_id.in_(operators), published_chunk()))
+    return stmt.where(*conditions(scope))
 
-    只过滤知识库会让密级受限的用户读到「机密」文档的正文——列表接口一旦漏掉
-    密级条件，检索阶段做的权限裁剪就被绕过了。语句必须已经 join 了 Document。
-    """
-    if scope.is_admin:
-        return stmt
-    if scope.kb_ids is not None:
-        stmt = stmt.where(kb_column.in_(scope.kb_ids or [""]))
-    if scope.security_levels is not None:
-        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
-    if scope.departments is not None:
-        stmt = stmt.where(Document.department.in_(scope.departments or [""]))
-    return stmt
+
+def _upload_rights(scope, kb_id, level):
+    require(scope, 'edit', kb_id)
+    if level not in LEVELS or (scope.security_levels is not None and level not in scope.security_levels):
+        raise ForbiddenError('无权设置此密级')
 
 
 def _count(db: Session, stmt) -> int:
@@ -123,10 +161,13 @@ def list_kb(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     active_only: bool = False,
+    action: str | None = None,
     include_counts: bool = Query(False, description="附带可见文档数和已发布切片数"),
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
+    if action in MINIMUM:
+        scope = limited(scope,action)
     stmt = select(KnowledgeBase)
     if active_only:
         stmt = stmt.where(KnowledgeBase.status == "active")
@@ -152,10 +193,12 @@ def list_kb(
             ), scope).group_by(Document.kb_id)
         document_counts = {kb_id: count for kb_id, count in db.execute(documents)}
         chunk_counts = {kb_id: count for kb_id, count in db.execute(chunks)}
+    labels = visibility_labels(db,scope,[kb.id for kb in items])
     return Page(items=[KnowledgeBaseListItem.model_validate(kb).model_copy(update={
+        'visibility':labels.get(kb.id,kb.visibility),
         "document_count": document_counts.get(kb.id, 0),
         "published_chunk_count": chunk_counts.get(kb.id, 0),
-    } if include_counts else None) for kb in items], total=total, page=page, size=size)
+    } if include_counts else {'visibility':labels.get(kb.id,kb.visibility)}) for kb in items], total=total, page=page, size=size)
 
 
 @kb_router.post("", response_model=KnowledgeBaseOut, status_code=201, summary="新建知识库")
@@ -164,19 +207,22 @@ def create_kb(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    if not scope.is_admin:
-        raise ForbiddenError("只有管理员可以新建知识库")
+    require(scope, 'create')
     kb_id = payload.id or new_id("kb")
     if db.get(KnowledgeBase, kb_id):
         raise ConflictError(f"知识库 ID 已存在：{kb_id}", code="KB_ID_EXISTS")
     data = payload.model_dump(exclude={"id"})
-    if not data.get("owner"):
+    if not scope.is_admin or not data.get("owner"):
         data["owner"] = scope.username or None
     kb = KnowledgeBase(id=kb_id, status="active", **data)
     db.add(kb)
+    if 'tiers' in scope.extra:
+        db.add(ResourceGrant(id=new_id('grant'), kb_id=kb_id, principal='user:'+scope.user_id, tier='owner'))
+    event(db,scope.user_id,'kb.create',kb_id)
     db.commit()
     db.refresh(kb)
-    return KnowledgeBaseOut.model_validate(kb)
+    label = visibility_labels(db,scope,[kb.id]).get(kb.id,kb.visibility)
+    return KnowledgeBaseOut.model_validate(kb).model_copy(update={'visibility':label})
 
 
 @kb_router.get("/upload-capabilities", summary="当前上传格式和限制")
@@ -195,7 +241,8 @@ def get_kb(
     kb = db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("knowledge_base", kb_id)
-    return KnowledgeBaseOut.model_validate(kb)
+    label = visibility_labels(db,scope,[kb.id]).get(kb.id,kb.visibility)
+    return KnowledgeBaseOut.model_validate(kb).model_copy(update={'visibility':label})
 
 
 @kb_router.patch("/{kb_id}", response_model=KnowledgeBaseOut, summary="更新知识库")
@@ -205,21 +252,25 @@ def update_kb(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    if not scope.is_admin:
-        raise ForbiddenError("只有管理员可以修改知识库")
+    require(scope, 'manage', kb_id)
+    if payload.status is not None:
+        require(scope, 'owner', kb_id)
     kb = db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("knowledge_base", kb_id)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(kb, key, value)
+    event(db,scope.user_id,'kb.update',kb_id)
     db.commit()
     db.refresh(kb)
-    return KnowledgeBaseOut.model_validate(kb)
+    label = visibility_labels(db,scope,[kb.id]).get(kb.id,kb.visibility)
+    return KnowledgeBaseOut.model_validate(kb).model_copy(update={'visibility':label})
 
 
 @kb_router.get("/{kb_id}/documents", response_model=Page[DocumentOut], summary="知识库下文档列表")
 def list_documents(
     kb_id: str,
+    published_only: bool = False,
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -229,8 +280,10 @@ def list_documents(
     if not db.get(KnowledgeBase, kb_id):
         raise NotFoundError("knowledge_base", kb_id)
     stmt = select(Document).where(Document.kb_id == kb_id)
-    if not scope.is_admin and scope.security_levels is not None:
-        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
+    require(scope,'read',kb_id)
+    if published_only:
+        stmt = stmt.where(published_document())
+    stmt = _apply_scope(stmt, scope)
     items = db.scalars(stmt.offset((page - 1) * size).limit(size)).all()
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     return Page(items=[DocumentOut.model_validate(i) for i in items],
@@ -248,6 +301,7 @@ def create_document(
     _assert_kb(scope, kb_id)
     if not db.get(KnowledgeBase, kb_id):
         raise NotFoundError("knowledge_base", kb_id)
+    _upload_rights(scope,kb_id,payload.security_level)
     doc_id = payload.id or new_id("doc")
     if db.get(Document, doc_id):
         raise ConflictError(f"文档 ID 已存在：{doc_id}", code="DOCUMENT_ID_EXISTS")
@@ -255,6 +309,7 @@ def create_document(
     doc = Document(id=doc_id, kb_id=kb_id, status="uploaded",
                    **payload.model_dump(exclude={"id", "kb_id"}))
     db.add(doc)
+    event(db,scope.user_id,'document.create',doc_id)
     db.commit()
     db.refresh(doc)
     return DocumentOut.model_validate(doc)
@@ -268,6 +323,7 @@ def upload_documents(
     files: list[UploadFile] = File(...),
     tags: Optional[str] = Form(None, max_length=2048),
     uploader: Optional[str] = Form(None, max_length=64),
+    restricted_to: list[str] | None = Form(None),
     security_level: str = Form("内部", max_length=32),
     department: Optional[str] = Form(None, max_length=64),
     version: str = Form("V1.0", max_length=32),
@@ -281,6 +337,14 @@ def upload_documents(
         raise NotFoundError("knowledge_base", kb_id)
     if kb.status != "active":
         raise ConflictError("知识库未启用", code="KB_NOT_ACTIVE")
+    _upload_rights(scope,kb_id,security_level)
+    if restricted_to:
+        from app.api.access import validate_principal
+        require(scope, 'manage', kb_id)
+        for key in restricted_to:
+            validate_principal(db,key)
+        if not scope.is_admin and not scope.extra['principals'].intersection(restricted_to):
+            raise BadRequestError('请保留自己的文档访问权限')
     # 上传人取认证态，不信任表单里传来的 uploader
     uploader = scope.username or uploader
     if len(files) > settings.max_upload_files:
@@ -300,6 +364,8 @@ def upload_documents(
             Document.content_hash == digest, Document.status == "ready").order_by(Document.created_at.desc()).limit(1))
 
     def duplicate(filename: str, doc: Document) -> DocumentUploadResult:
+        if doc.id in scope.extra.get('blocked',set()) or (scope.security_levels is not None and doc.security_level not in scope.security_levels):
+            return DocumentUploadResult(filename=filename, status='duplicate', message='文件重复，未导入')
         last = db.scalar(select(IngestJob).where(IngestJob.document_id == doc.id)
                          .order_by(IngestJob.created_at.desc(), IngestJob.id.desc()).limit(1))
         return DocumentUploadResult(filename=filename, status="duplicate", document_id=doc.id,
@@ -327,8 +393,11 @@ def upload_documents(
                 department=department, security_level=security_level, tags=tag_list, uploader=uploader,
                 content_hash=digest, managed_hash=digest, file_size=size, chunk_count=0)
             db.add(doc)
+            if restricted_to:
+                db.add(DocumentPolicy(document_id=doc.id, principals=restricted_to))
+            event(db,scope.user_id,'document.upload',doc.id,kb_id=kb_id)
             try:
-                job = enqueue(db, doc, uploader)
+                job = enqueue(db, doc, uploader, actor=scope,action='edit')
                 db.commit()
             except IntegrityError:
                 db.rollback()
@@ -381,12 +450,7 @@ def recent_uploads(
     if kb_id:
         _assert_kb(scope, kb_id)
         stmt = stmt.where(Document.kb_id == kb_id)
-    elif not scope.is_admin and scope.kb_ids is not None:
-        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
-    if not scope.is_admin and scope.security_levels is not None:
-        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
-    if not scope.is_admin and scope.departments is not None:
-        stmt = stmt.where(Document.department.in_(scope.departments or [""]))
+    stmt = _apply_scope(stmt, scope)
 
     rows = db.execute(
         stmt.order_by(Document.created_at.desc(), Document.id.desc()).limit(limit)
@@ -426,7 +490,11 @@ def get_document(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    return DocumentOut.model_validate(_load_document(db, scope, document_id))
+    doc = _load_document(db,scope,document_id)
+    result = DocumentOut.model_validate(doc)
+    event(db,scope.user_id,'document.read',doc.id)
+    db.commit()
+    return result
 
 
 @doc_router.patch("/{document_id}", response_model=DocumentOut, summary="更新文档元数据")
@@ -437,6 +505,8 @@ def update_document(
     scope: AccessScope = Depends(current_scope),
 ):
     doc = _load_document(db, scope, document_id)
+    require(scope, 'manage' if payload.status == 'deleted' else 'edit', doc.kb_id)
+    event(db,scope.user_id,'document.update',doc.id)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(doc, key, value)
     db.commit()
@@ -453,7 +523,10 @@ def list_chunks(
     _load_document(db, scope, document_id)
     chunks = db.scalars(select(Chunk).join(Document).where(Chunk.document_id == document_id, published_chunk())
                         .order_by(Chunk.block_order, Chunk.id)).all()
-    return [_chunk_out(c) for c in chunks]
+    result = [_chunk_out(c) for c in chunks]
+    event(db,scope.user_id,'document.preview',document_id)
+    db.commit()
+    return result
 
 
 @doc_router.get("/{document_id}/images/{image_name}", summary="读取文档解析出的图片")
@@ -469,7 +542,10 @@ def get_document_image(
     """
     _load_document(db, scope, document_id)
     object_uri = ""
-    for refs in db.scalars(select(Chunk.image_refs).where(Chunk.document_id == document_id)).all():
+    refs_query = select(Chunk.image_refs).join(Document).where(Chunk.document_id == document_id)
+    if 'tiers' in scope.extra:
+        refs_query = refs_query.where(published_chunk())
+    for refs in db.scalars(refs_query).all():
         for item in refs or []:
             if isinstance(item, dict) and item.get("name") == image_name:
                 object_uri = str(item.get("object_uri") or "")
@@ -485,7 +561,7 @@ def get_document_image(
         raise NotFoundError("image", image_name)
     media_type = "image/png" if image_name.lower().endswith(".png") else "image/jpeg"
     return Response(content=payload, media_type=media_type,
-                    headers={"Cache-Control": "private, max-age=3600"})
+                    headers={"Cache-Control": "private, no-store"})
 
 
 @doc_router.get("/{document_id}/jobs/latest", response_model=JobOut | None, summary="文档最新入库任务")
@@ -495,6 +571,7 @@ def latest_document_job(
     scope: AccessScope = Depends(current_scope),
 ):
     doc = _load_document(db, scope, document_id)
+    require(scope,'retry',doc.kb_id)
     if doc.active_job_id:
         job = db.get(IngestJob, doc.active_job_id)
         if job and job.document_id == document_id:
@@ -512,8 +589,10 @@ def retry_document(
     scope: AccessScope = Depends(current_scope),
 ):
     doc = _load_document(db, scope, document_id)
+    require(scope,'retry',doc.kb_id)
+    event(db,scope.user_id,'job.retry',doc.id)
     managed_path(doc)
-    job = enqueue(db, doc, doc.uploader)
+    job = enqueue(db, doc, scope.username, actor=scope)
     db.commit()
     db.refresh(job)
     background_tasks.add_task(process_document, job.id, document_id)
@@ -532,7 +611,10 @@ def get_job(
     if not job:
         raise NotFoundError("job", job_id)
     if job.document_id:
-        _load_document(db, scope, job.document_id)
+        doc = _load_document(db, scope, job.document_id)
+        require(scope, 'retry', doc.kb_id)
+    elif not scope.is_admin:
+        raise ForbiddenError()
     return JobOut.model_validate(job)
 
 
@@ -551,8 +633,10 @@ def retry_job(
     if not job.document_id:
         raise ConflictError("任务未关联文档，无法重试", code="JOB_NO_DOCUMENT")
     doc = _load_document(db, scope, job.document_id)
+    require(scope,'retry',doc.kb_id)
+    event(db,scope.user_id,'job.retry',doc.id)
     managed_path(doc)
-    enqueue(db, doc, job.operator, job=job)
+    enqueue(db, doc, scope.username, job=job, actor=scope)
     db.commit()
     db.refresh(job)
     background_tasks.add_task(process_document, job.id, job.document_id)
@@ -606,11 +690,13 @@ def update_chunk_content(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    """改正文后重算质量分并只对这一片重新向量化；权限与读取该文档一致。"""
+    """改正文后重算质量分并只对这一片重新向量化；额外要求切片编辑权限。"""
     chunk = db.get(Chunk, chunk_id)
     if not chunk:
         raise NotFoundError("chunk", chunk_id)
     document = _load_document(db, scope, chunk.document_id)
+    require(scope,'chunk',document.kb_id)
+    event(db,scope.user_id,'chunk.update',chunk.id)
     updated = update_chunk(db, chunk, document, payload.content, scope.username or scope.user_id)
     return _chunk_out(updated)
 
@@ -716,8 +802,7 @@ def list_jobs(
     stmt = (select(IngestJob, Document.title, Document.kb_id, KnowledgeBase.name)
             .outerjoin(Document, IngestJob.document_id == Document.id)
             .outerjoin(KnowledgeBase, Document.kb_id == KnowledgeBase.id))
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    stmt = stmt.where(*conditions(scope,'retry'))
     if status:
         stmt = stmt.where(IngestJob.status == status)
     if source_type:
@@ -753,8 +838,7 @@ def job_stats(
         func.sum(case((IngestJob.source_type == "connector", 1), else_=0)),
         func.avg(func.coalesce(IngestJob.duration_ms, 0)),
     ).select_from(IngestJob).outerjoin(Document, IngestJob.document_id == Document.id)
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    stmt = stmt.where(*conditions(scope,'retry'))
     total, running, success, failed, upload, connector, avg_ms = db.execute(stmt).one()
     return {
         "total": total or 0,
@@ -785,8 +869,7 @@ def failure_stats(
     stmt = select(IngestJob).outerjoin(
         Document, IngestJob.document_id == Document.id).where(
         IngestJob.status.in_(("failed", "cancelled")))
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    stmt = stmt.where(*conditions(scope,'retry'))
     jobs = db.scalars(stmt).all()
 
     by_code: dict[str, int] = {}
@@ -804,8 +887,7 @@ def failure_stats(
                     .select_from(IngestJob)
                     .outerjoin(Document, IngestJob.document_id == Document.id)
                     .where(IngestJob.attempt > 0, IngestJob.updated_at >= day_start))
-    if scope.kb_ids is not None and not scope.is_admin:
-        retried_stmt = retried_stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    retried_stmt = retried_stmt.where(*conditions(scope,'retry'))
     retried_today = db.scalar(retried_stmt) or 0
 
     suggestions = [

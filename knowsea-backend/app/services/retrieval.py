@@ -23,9 +23,15 @@ from app.core.config import settings
 from app.core.utils import Timer
 from app.db.models import Chunk, Document, KnowledgeBase
 from app.db.publication import published_chunk
-from app.integrations.vectorstores import get_vector_store
+from app.integrations.vectorstores import MilvusVectorStore, get_vector_store
 from app.integrations.vectorstores.keyword import KeywordVectorStore
-from app.schemas.retrieval import RetrievedChunk, RouteStat, SearchRequest, SearchResponse
+from app.schemas.retrieval import (
+    RetrievedChunk,
+    RouteStat,
+    SearchRequest,
+    SearchResponse,
+)
+from app.services.access import published_document
 from app.services.rerank import reciprocal_rank_fusion, rerank_docs, set_rerank_override
 
 logger = logging.getLogger("knowsea.retrieval")
@@ -69,6 +75,8 @@ def _eligible(kb_ids, access: AccessScope | None, filters: dict):
     if kb_ids is not None:
         conditions.append(Document.kb_id.in_(kb_ids))
     if access is not None and not access.is_admin:
+        if access.extra.get('blocked'):
+            conditions.append(Document.id.not_in(access.extra['blocked']))
         if access.security_levels is not None:
             conditions.append(Document.security_level.in_(access.security_levels))
         if access.departments is not None:
@@ -78,7 +86,9 @@ def _eligible(kb_ids, access: AccessScope | None, filters: dict):
         if value not in (None, "", [], {}):
             conditions.append(column.in_([str(v) for v in value]) if isinstance(value, (list, tuple, set))
                               else column == str(value))
-    if filters.get("valid_only", settings.retrieve_valid_only):
+    if access and 'tiers' in access.extra:
+        conditions.append(published_document())
+    elif filters.get("valid_only", settings.retrieve_valid_only):
         conditions.append(or_(Document.valid_to.is_(None), Document.valid_to == "",
                               Document.valid_to >= date.today().isoformat()))
     if settings.retrieval_min_quality > 0:
@@ -86,7 +96,7 @@ def _eligible(kb_ids, access: AccessScope | None, filters: dict):
     return and_(*conditions)
 
 
-def _recall(db, store, request, kb_ids, eligible, depth):
+def _recall(db, store, request, kb_ids, eligible, depth, access=None):
     def fetch(routes):
         ids = {item.chunk_id for hits in routes.values() for item in hits}
         if not ids:
@@ -95,11 +105,33 @@ def _recall(db, store, request, kb_ids, eligible, depth):
             Chunk.id.in_(ids), published_chunk(), eligible))
         return {chunk.id: (chunk, title) for chunk, title in rows}
 
+    vector_options = {}
+    if isinstance(store, MilvusVectorStore) and access and 'tiers' in access.extra:
+        # 旧集合没有文档属性。限制排除表达式大小，超限时只走带完整权限谓词的 SQL 召回。
+        allowed = and_(
+            Chunk.kb_id == Document.kb_id,
+            published_document(),
+            published_chunk(),
+            Document.security_level.in_(access.security_levels),
+        )
+        if access.extra["blocked"]:
+            allowed &= Document.id.not_in(access.extra["blocked"])
+        # 新旧版本并存时，NULL 版本与当前版本比较为 UNKNOWN；NOT UNKNOWN 不会命中。
+        blocked = list(db.scalars(
+            select(Chunk.id).join(Document)
+            .where(Chunk.kb_id.in_(kb_ids), allowed.is_not(True))
+            .limit(4097)
+        ))
+        if len(blocked) > 4096:
+            logger.info('受限切片较多，本次使用权限过滤后的关键词召回')
+            store = KeywordVectorStore()
+        elif blocked:
+            vector_options['excluded_chunks'] = blocked
     if not isinstance(store, KeywordVectorStore):
-        # 向量索引只存库 ID。过滤后不足时最多扩大两次，保留原有每路深度预算。
+        # 对索引中的过期 ID 仍执行 SQL 复核，过滤后不足时最多扩大两次。
         limit = depth
         for _ in range(3):
-            routes = store.search_routes(db=db, query=request.query, top_k=limit, kb_ids=kb_ids)
+            routes = store.search_routes(db=db, query=request.query, top_k=limit, kb_ids=kb_ids, **vector_options)
             if request.mode != "hybrid":
                 wanted = "dense" if request.mode == "vector" else "sparse"
                 routes = {name: hits for name, hits in routes.items() if name == wanted}
@@ -125,7 +157,7 @@ def _recall(db, store, request, kb_ids, eligible, depth):
     return routes, fetch(routes)
 
 
-def _expand_sections(db: Session, top: list[RetrievedChunk], max_chars: int) -> None:
+def _expand_sections(db: Session, top: list[RetrievedChunk], max_chars: int, eligible=None) -> None:
     """父子切片的"父"：为每个命中切片补上同一章节内相邻的已发布切片正文。
 
     检索和重排都只看小切片（命中准），大模型读到的是它所在的整段（看得全）。
@@ -146,7 +178,7 @@ def _expand_sections(db: Session, top: list[RetrievedChunk], max_chars: int) -> 
         select(Chunk).join(Document, Chunk.document_id == Document.id).where(
             Chunk.document_id.in_(document_ids),
             Chunk.section_path.in_(section_paths),
-            published_chunk(),
+            published_chunk(), eligible if eligible is not None else True,
         )
     ).scalars().all()
 
@@ -220,7 +252,7 @@ class RetrievalService:
 
         with Timer() as timer:
             eligible = _eligible(kb_ids, access, request.filters)
-            routes, chunk_map = _recall(db, store, request, kb_ids, eligible, depth)
+            routes, chunk_map = _recall(db, store, request, kb_ids, eligible, depth, access)
             if not chunk_map:
                 return SearchResponse(query=request.query, mode=request.mode, total=0, chunks=[],
                                       routes=[RouteStat(name=k, hit_count=0, weight=_route_weight(k)) for k in routes],
@@ -302,7 +334,7 @@ class RetrievalService:
 
             # 重排只看小切片；确定最终结果后，再为每条补上所在章节的相邻正文
             if request.expand_context if request.expand_context is not None else settings.parent_context_enabled:
-                _expand_sections(db, top, settings.parent_context_max_chars)
+                _expand_sections(db, top, settings.parent_context_max_chars, eligible)
 
         return SearchResponse(
             query=request.query,

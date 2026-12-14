@@ -21,25 +21,53 @@ from app.api.health import router as health_router
 from app.api.router import api_router
 from app.core.config import settings
 from app.core.errors import (
-    APIError, api_error_handler, unhandled_error_handler, validation_error_handler,
+    APIError,
+    api_error_handler,
+    unhandled_error_handler,
+    validation_error_handler,
 )
-from app.core.logging_utils import bind_log_context, configure_logging, reset_log_context
+from app.core.logging_utils import (
+    bind_log_context,
+    configure_logging,
+    reset_log_context,
+)
 from app.core.timeutils import UTCJSONResponse
 from app.core.utils import new_id
 from app.db.base import SessionLocal, init_db
+from app.db.models import DirectoryNode, User
 from app.db.seed import seed_all, seed_models, seed_users
-
+from app.services.access import bootstrap
 
 configure_logging()
 
 
+def initialize_directory(db):
+    """只在全新环境初始化账号，已有业务库绝不补建默认口令的演示用户。"""
+    development = settings.app_env.lower() in {"dev", "development", "local", "test"}
+    if not development and (not settings.auth_enabled or not settings.auth_token_secret.strip()):
+        raise RuntimeError("非开发环境必须启用 AUTH_ENABLED 并配置固定的 AUTH_TOKEN_SECRET")
+    if not db.get(DirectoryNode, "root") and db.query(User.id).first() is None:
+        password = settings.bootstrap_admin_password
+        if development and not password:
+            seed_all(db)
+            seed_users(db)
+        else:
+            from app.api.auth import ensure_user
+
+            secret = password.get_secret_value() if password else ""
+            if not 12 <= len(secret.strip()) <= 128 or len(secret) > 128:
+                raise RuntimeError("空库首次启动必须提供 12～128 位 BOOTSTRAP_ADMIN_PASSWORD")
+            ensure_user(db, "admin", secret, display_name="超级管理员", role="admin")
+            db.flush()
+    bootstrap(db)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """应用启动时建表并灌入演示数据；正式项目这里换成 Alembic 迁移。"""
+    """建表、迁移账号范围，再启动任务恢复和后台工作线程。"""
     init_db()
     with SessionLocal() as db:
-        seed_all(db)
-        seed_users(db)
+        initialize_directory(db)
         seed_models(db)
     # 补算历史切片质量分、恢复上次被中断的入库任务；任何失败都不影响启动
     from app.services.job_resume import recovery_loop, startup_maintenance

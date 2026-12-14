@@ -59,11 +59,13 @@ python -m unittest discover -s tests -v
 
 ## 鉴权与权限
 
+> 组织权限升级、首次初始化和角色定义以 [ACCESS.md](ACCESS.md) 为准。首次升级前停旧实例并备份，单实例完成迁移后重新登录。
+
 - `POST /api/v1/auth/login` 换取令牌，其余接口都要带 `Authorization: Bearer <token>`。
 - 权限过滤在检索阶段生效：越权知识库不会产生候选，直接读文档返回 403。
 - 鉴权失败一律 401，不退化成匿名全量访问。
-- 演示账号：`admin / admin`（全部权限）、`operator / operator123`（仅客服 FAQ 库、公开与内部密级）。
-- 生产部署必须设置 `AUTH_TOKEN_SECRET`，并改掉演示口令。
+- 本地空库演示账号：`admin`（超级管理员，无默认知识正文权限）、`operator`（客服 FAQ 库、公开与内部密级）。
+- 正式部署应设置 `APP_ENV=prod`、`AUTH_ENABLED=true` 和固定 `AUTH_TOKEN_SECRET`；空库首启必须注入 `BOOTSTRAP_ADMIN_PASSWORD`，已有账号不会被重置。
 
 ## 评测
 
@@ -156,7 +158,7 @@ python -m unittest discover -s tests -v
 `complete_with_info()` 会返回实际使用的模型，问答上报的模型名以它为准——
 否则主用降级后会出现"回答来自降级模型、却报主用模型名"的误导。
 
-接口（写操作限管理员）：
+接口（需模型配置权限）：
 `GET/POST/PATCH/DELETE /models/providers`、`/models/instances`、
 `POST /models/instances/{id}/test`（连通性测试，10 秒超时，失败不抛异常）、
 `GET/PUT /models/routes`、`GET /models/changes`。
@@ -197,7 +199,7 @@ python -m unittest discover -s tests -v
 
 ## 本地目录连接器
 
-接口在 `app/api/connectors.py`，写操作仅限管理员：
+接口在 `app/api/connectors.py`，需连接器功能及对应库的管理档授权：
 
 - `GET/POST /connectors`、`PATCH/DELETE /connectors/{id}`、`POST /connectors/{id}/sync`（立即同步）。
 - `GET /connectors/sync-runs` 为最近的同步记录，`GET /connectors/sync-stats` 为当日统计。
@@ -228,7 +230,7 @@ python -m unittest discover -s tests -v
 
 ## 反馈闭环
 
-反馈的提交与列表在 `app/api/chat.py`，处理接口在 `app/api/feedback.py`（写操作仅限管理员）：
+反馈的提交与列表在 `app/api/chat.py`，处理接口在 `app/api/feedback.py`（需复核权限，回流需目标操作授权）：
 
 - `POST /chat/feedback`：对话反馈提交 `question`、`feedback_type`、`session_id`、`message_id`（助手消息 ID）。`correction` 单独存储纠正建议。关联新消息时由后端还原原问题、原回答、知识库和引用；未关联的旧客户端请求仍可记录反馈。
 - `GET /chat/feedback?status=pending,processing&issue_type=&priority=&kb_id=`：按条件筛选反馈。
@@ -354,7 +356,7 @@ python -m unittest discover -s tests -v
 
 ### 后台评测接口
 
-评测集、题目、结果及运行接口仅管理员可访问。`POST /api/v1/evaluation-sets/runs`
+评测集、题目、结果及运行接口需具备相关全部知识库的评测权限。`POST /api/v1/evaluation-sets/runs`
 校验评测集和档位配置后立即返回 `202`、运行 ID 与 `queued` 状态；客户端可通过
 `GET /api/v1/evaluation-sets/runs/{id}/status` 查询状态和 `completed_cases / case_count`，
 完成后再请求 `GET /api/v1/evaluation-sets/runs/{id}` 读取逐题明细。

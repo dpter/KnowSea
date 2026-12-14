@@ -3,11 +3,12 @@
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
-from app.core.auth import AccessScope, extract_token, scope_for_user, verify_token
+from app.core.auth import AccessScope, extract_token, verify_token
 from app.core.config import settings
 from app.core.errors import ForbiddenError, UnauthorizedError
 from app.db.base import get_db
 from app.db.models import User
+from app.services.access import require, resolve
 
 
 def _is_image_request(request: Request) -> bool:
@@ -31,7 +32,18 @@ def current_scope(request: Request, db: Session = Depends(get_db)) -> AccessScop
     user = db.get(User, str(payload.get("sub") or ""))
     if user is None or not user.is_active:
         raise UnauthorizedError("账号不存在或已停用")
-    return scope_for_user(user)
+    scope = resolve(db, user)
+    if scope.extra.get("revision") != payload.get("rev"):
+        raise UnauthorizedError("登录状态已更新，请重新登录")
+    return scope
+
+
+def permission(action: str):
+    def check(scope: AccessScope = Depends(current_scope)):
+        require(scope, action)
+        return scope
+
+    return check
 
 
 def require_admin(scope: AccessScope = Depends(current_scope)) -> AccessScope:

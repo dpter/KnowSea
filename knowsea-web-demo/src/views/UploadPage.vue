@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { catalog, principals } from '@/api/access'
+import { auth } from '@/stores/auth'
 import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -15,14 +17,26 @@ interface QueueItem {
   status: string
   raw: File
   jobId?: string
+  kbId?: string
   docId?: string
   error?: string
 }
 
 const kb = ref('')
+const canTrack = (id?: string) => !!id && auth.can('retry', id) && auth.can('read', id)
+const lostAccess = (error: any) => error?.status === 401 || error?.status === 403
 
 const tags = ref<string[]>(['设备', '操作规范'])
-const scope = ref('生产部可见')
+const department=ref('')
+const level=ref(auth.user.value?.securityLevels?.includes('内部')?'内部':auth.user.value?.securityLevels?.[0]||'公开')
+const restriction=ref<string[]>([])
+const options=ref<{value:string;label:string}[]>([])
+watch(kb,async id=>{
+  restriction.value=[]
+  if(auth.can('manage',id)){
+    try{options.value=principals(await catalog())}catch(e:any){ElMessage.error(e.message)}
+  }
+})
 const queue = ref<QueueItem[]>([])
 const recentRows = ref<Record<string, any>[]>([])
 const uploading = ref(false)
@@ -110,12 +124,6 @@ function docStatus(status: string): string {
   return map[status] || status
 }
 
-function scopeToLevel(value: string): string {
-  if (value === '全公司可见') return '公开'
-  if (value === '仅管理员') return '机密'
-  return '内部'
-}
-
 function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return '—'
   if (bytes < 1024) return `${bytes} B`
@@ -136,7 +144,7 @@ function recentStatus(row: {
 
 async function loadRecent() {
   const target = kb.value
-  if (!target) return
+  if (!target || !auth.can('read', target)) return
   try {
     const rows = await documentApi.recentUploads({ kb_id: target, limit: 10 })
     if (kb.value !== target || disposed) return
@@ -204,8 +212,13 @@ function openTask(docId: string, title: string, jobId?: string) {
       taskError.value = ''
       if (job && jobRunning(job)) taskTimer = window.setTimeout(refresh, 1200)
       else if (wasRunning) void loadRecent()
-    } catch {
+    } catch (error) {
       if (!active()) return
+      if (lostAccess(error)) {
+        task.value = null
+        taskError.value = '当前无权查看任务详情。'
+        return
+      }
       taskError.value = '暂时无法读取任务，正在自动重试。'
       taskTimer = window.setTimeout(refresh, 3000)
     } finally {
@@ -263,8 +276,14 @@ function pollJob(item: QueueItem) {
       item.status = stageLabel(job.stage)
       item.error = undefined
       schedule(1200)
-    } catch {
+    } catch (error) {
       if (disposed || item.jobId !== jobId || !pollTimers.has(item.id)) return
+      if (lostAccess(error)) {
+        stopPolling(item.id)
+        item.status = '已接收'
+        item.error = '当前无权查看任务详情'
+        return
+      }
       item.status = '状态暂不可用'
       item.error = '暂时无法查询；正在自动重试'
       schedule(3000)
@@ -295,21 +314,24 @@ async function startUpload() {
   const form = new FormData()
   pending.forEach(q => form.append('files', q.raw, q.name))
   form.append('tags', tags.value.join(','))
-  form.append('uploader', 'admin')
-  form.append('security_level', scopeToLevel(scope.value))
+  form.append('security_level',level.value)
+  form.append('department',department.value)
+  restriction.value.forEach(k=>form.append('restricted_to',k))
 
   try {
-    const res = await documentApi.upload(kb.value, form)
+    const target = kb.value
+    const res = await documentApi.upload(target, form)
     // 服务端按提交顺序返回，不能以可能重复的文件名匹配。
     res.items.forEach((result, index) => {
       const item = pending[index]
       if (!item) return
       item.error = undefined
       item.docId = result.document_id || undefined
-      item.jobId = result.job_id || undefined
+      item.kbId = target
+      item.jobId = canTrack(target) ? result.job_id || undefined : undefined
       if (result.status === 'created' || (result.status === 'duplicate' && item.jobId)) {
-        item.status = '排队中'
-        pollJob(item)
+        item.status = item.jobId ? '排队中' : '已接收'
+        if (item.jobId) pollJob(item)
       } else if (result.status === 'duplicate') {
         item.status = '重复文件'
       } else {
@@ -402,18 +424,16 @@ onBeforeUnmount(() => {
         </el-upload>
         <el-form label-position="top" class="upload-form">
           <el-form-item label="目标知识库">
-            <KnowledgeSelect v-model="kb" style="width:100%" placeholder="请选择知识库" active-only select-first />
+            <KnowledgeSelect action="edit" v-model="kb" style="width:100%" placeholder="请选择知识库" active-only select-first />
           </el-form-item>
           <el-form-item label="默认标签">
             <el-select v-model="tags" multiple allow-create filterable default-first-option style="width:100%">
               <el-option v-for="t in ['设备', '操作规范', '点检', '制度', '客服', '产品']" :key="t" :label="t" :value="t" />
             </el-select>
           </el-form-item>
-          <el-form-item label="可见范围">
-            <el-select v-model="scope" style="width:100%">
-              <el-option v-for="s in ['全公司可见', '生产部可见', '客服部可见', '仅管理员']" :key="s" :label="s" :value="s" />
-            </el-select>
-          </el-form-item>
+          <el-form-item label="归属部门"><el-input v-model="department" maxlength="64" placeholder="仅作分类，不改变授权"/></el-form-item>
+          <el-form-item label="文档密级"><el-select v-model="level"><el-option v-for="s in auth.user.value?.securityLevels" :key="s" :label="s" :value="s"/></el-select></el-form-item>
+          <el-form-item v-if="auth.can('manage',kb)" label="文档访问范围"><el-select v-model="restriction" filterable multiple placeholder="默认继承知识库；选择后仅名单可用"><el-option v-for="o in options" :key="o.value" v-bind="o"/></el-select></el-form-item>
           <el-button type="primary" style="width:100%" :loading="uploading" @click="startUpload">
             {{ uploading ? '正在上传...' : '开始上传并提交解析' }}
           </el-button>
@@ -441,8 +461,8 @@ onBeforeUnmount(() => {
             </el-table-column>
             <el-table-column label="操作" min-width="155">
               <template #default="{ row }">
-                <el-button v-if="row.docId" link type="primary" size="small" @click="openTask(row.docId, row.name, row.jobId)">处理详情</el-button>
-                <el-button v-if="row.status === '失败' && row.jobId" link type="primary" size="small" @click="retryProcessing(row)">重试处理</el-button>
+                <el-button v-if="row.docId && canTrack(row.kbId)" link type="primary" size="small" @click="openTask(row.docId, row.name, row.jobId)">处理详情</el-button>
+                <el-button v-if="row.status === '失败' && row.jobId && canTrack(row.kbId)" link type="primary" size="small" @click="retryProcessing(row)">重试处理</el-button>
               </template>
             </el-table-column>
             <el-table-column width="70" align="center">
@@ -467,9 +487,9 @@ onBeforeUnmount(() => {
         </el-table-column>
         <el-table-column label="操作" width="175" align="center" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openTask(row.id, row.name, row.jobId)">处理详情</el-button>
+            <el-button v-if="canTrack(kb)" link type="primary" size="small" @click="openTask(row.id, row.name, row.jobId)">处理详情</el-button>
             <el-button v-if="row.status === '已入库'" link type="primary" size="small" @click="openResult(row.id, row.name)">查看切片</el-button>
-            <el-button v-if="row.status === '失败' && row.jobId" link type="warning" size="small" @click="retryRecent(row)">重试</el-button>
+            <el-button v-if="row.status === '失败' && row.jobId && canTrack(kb)" link type="warning" size="small" @click="retryRecent(row)">重试</el-button>
           </template>
         </el-table-column>
       </el-table>

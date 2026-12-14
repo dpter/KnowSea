@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { auth } from '@/stores/auth'
+import { get, put } from '@/api/client'
+import { catalog, principals } from '@/api/access'
 import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -49,6 +52,30 @@ function onPage(p: number) { page.value = p; load() }
 function validText(v?: string | null) { return v || '长期' }
 
 onMounted(load)
+const options=ref<{value:string;label:string}[]>([])
+const policy=reactive({id:'',title:'',level:'',keys:[] as string[],visible:false,saving:false})
+async function copyId(id: string) {
+  try {
+    await navigator.clipboard.writeText(id)
+    ElMessage.success('已复制文档 ID，可在权限查询中粘贴')
+  } catch {
+    ElMessage.info(`请手动复制文档 ID：${id}`)
+  }
+}
+async function editPolicy(row:DocumentItem){
+  try{
+    const [rule,people]=await Promise.all([get<{principals:string[]|null;security_level:string}>('/access/documents/'+row.id),catalog()])
+    options.value=principals(people)
+    Object.assign(policy,{id:row.id,title:row.title,level:rule.security_level,keys:rule.principals||[],visible:true})
+  }catch(e:any){ElMessage.error(e.message)}
+}
+async function savePolicy(){
+  policy.saving=true
+  try{
+    await put('/access/documents/'+policy.id,{principals:policy.keys.length?policy.keys:null,security_level:policy.level})
+    policy.visible=false;ElMessage.success('文档权限已更新');await load()
+  }catch(e:any){ElMessage.error(e.message)}finally{policy.saving=false}
+}
 </script>
 
 <template>
@@ -89,6 +116,11 @@ onMounted(load)
         <el-table-column label="文档名称" min-width="230" show-overflow-tooltip>
           <template #default="{ row }">{{ row.title }}</template>
         </el-table-column>
+        <el-table-column v-if="auth.hasResource('manage')" label="文档 ID" min-width="160" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-button v-if="auth.can('manage', row.kb_id)" link type="primary" @click="copyId(row.id)">{{ row.id }}</el-button>
+          </template>
+        </el-table-column>
         <el-table-column label="知识库" min-width="130" show-overflow-tooltip>
           <template #default="{ row }">{{ row.kb_name || row.kb_id }}</template>
         </el-table-column>
@@ -123,7 +155,17 @@ onMounted(load)
         <el-table-column label="更新时间" width="150">
           <template #default="{ row }">{{ String(row.updated_at).replace('T', ' ').slice(0, 19) }}</template>
         </el-table-column>
+        <el-table-column label="权限" width="85" fixed="right" v-if="auth.hasResource('manage')"><template #default="{row}">
+          <el-button v-if="auth.can('manage',row.kb_id) && row.source_type!=='connector'" link type="primary" @click="editPolicy(row)">设置</el-button>
+        </template></el-table-column>
       </el-table>
+      <el-dialog v-model="policy.visible" title="文档权限" width="min(500px,95vw)">
+        <p>{{policy.title}}</p><el-form label-position="top">
+          <el-form-item label="密级"><el-select v-model="policy.level"><el-option v-for="s in auth.user.value?.securityLevels" :key="s" :value="s" :label="s"/></el-select></el-form-item>
+          <el-form-item label="可见名单（留空恢复继承知识库权限）"><el-select v-model="policy.keys" multiple filterable placeholder="继承知识库"><el-option v-for="o in options" :key="o.value" v-bind="o"/></el-select></el-form-item>
+          <small>名单只会收窄权限，请保留自己的访问资格。</small>
+        </el-form><template #footer><el-button @click="policy.visible=false">取消</el-button><el-button type="primary" :loading="policy.saving" @click="savePolicy">保存</el-button></template>
+      </el-dialog>
 
       <div class="pager">
         <el-pagination background layout="total, prev, pager, next" :total="total"

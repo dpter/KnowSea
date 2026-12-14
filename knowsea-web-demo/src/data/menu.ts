@@ -94,6 +94,7 @@ export const menuGroups: MenuGroup[] = [
     children: [
       { id: 'chat', title: '智能问答', icon: 'ChatDotRound', pages: [
         { id: 'workbench', title: '对话工作台', icon: 'ChatDotRound', view: 'chat' },
+        { id: 'library', title: '我的知识库', icon: 'Reading', view: 'library' },
         { id: 'history', title: '会话记录', icon: 'Clock', view: 'chatHistory' },
       ] },
       { id: 'integration', title: '业务集成', icon: 'Connection', pages: [
@@ -122,14 +123,18 @@ export const menuGroups: MenuGroup[] = [
   {
     id: 'system', letter: 'F', title: '权限与系统',
     children: [
-      { id: 'access', title: '权限组织', icon: 'User', pages: [
-        { id: 'users', title: '用户与角色', icon: 'User' },
-        { id: 'policies', title: '权限策略', icon: 'Key' },
+      { id: 'access', title: '组织与用户', icon: 'User', pages: [
+        { id: 'orgs', title: '组织架构', icon: 'OfficeBuilding', view: 'directory' },
+        { id: 'users', title: '用户管理', icon: 'User', view: 'directory' },
+        { id: 'groups', title: '用户组管理', icon: 'Connection', view: 'directory' },
+      ] },
+      { id: 'permissions', title: '角色与权限', icon: 'Key', pages: [
+        { id: 'roles', title: '角色管理', icon: 'Key', view: 'directory' },
+        { id: 'grants', title: '知识授权', icon: 'Lock', view: 'grants' },
+        { id: 'explain', title: '权限查询', icon: 'Search', view: 'grants' },
       ] },
       { id: 'audit', title: '审计日志', icon: 'View', pages: [
-        { id: 'documents', title: '文档操作', icon: 'Document' },
-        { id: 'queries', title: '问答检索', icon: 'Search' },
-        { id: 'exports', title: '访问导出', icon: 'Download' },
+        { id: 'events', title: '访问与变更记录', icon: 'Document', view: 'events' },
       ] },
       { id: 'settings', title: '系统设置', icon: 'Setting', pages: [
         { id: 'storage', title: '存储配置', icon: 'Coin' },

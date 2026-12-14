@@ -5,7 +5,7 @@ import { knowledgeApi } from '@/api'
 import type { KnowledgeBase } from '@/api/types'
 
 const model = defineModel<string | string[]>({ required: true })
-const props = defineProps<{ activeOnly?: boolean; selectFirst?: boolean; allOption?: boolean }>()
+const props = defineProps<{ activeOnly?: boolean; selectFirst?: boolean; allOption?: boolean; action?: string }>()
 const size = 30
 const page = ref(1)
 const total = ref(0)
@@ -34,7 +34,7 @@ async function load(term = '', target = 1) {
   loading.value = true
   try {
     const result = await knowledgeApi.listKb({ keyword: term || undefined, page: target, size,
-      active_only: props.activeOnly ? 'true' : undefined }, request.signal)
+      active_only: props.activeOnly ? 'true' : undefined, ...(props.action ? {action:props.action} : {}) }, request.signal)
     if (request.signal.aborted) return
     keyword = term
     options.value = result.items

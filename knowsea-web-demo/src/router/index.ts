@@ -6,6 +6,10 @@ import { auth } from '@/stores/auth'
 const DemoPage = () => import('@/views/DemoPage.vue')
 
 const viewComponents: Record<string, () => Promise<any>> = {
+  library: () => import('@/views/LibraryPage.vue'),
+  directory: () => import('@/views/DirectoryPage.vue'),
+  grants: () => import('@/views/GrantPage.vue'),
+  events: () => import('@/views/AccessEventsPage.vue'),
   chatHistory: () => import('@/views/ChatHistoryPage.vue'),
   chat: () => import('@/views/ChatPage.vue'),
   upload: () => import('@/views/UploadPage.vue'),
@@ -59,14 +63,26 @@ const router = createRouter({
   routes,
 })
 
-router.beforeEach((to, _from, next) => {
+import { allowed, landing } from '@/stores/navigation'
+router.beforeEach(async (to, _from, next) => {
   if (to.path !== '/login' && !auth.isLoggedIn.value) {
     next({ path: '/login', query: { redirect: to.fullPath } })
     return
   }
   if (to.path === '/login' && auth.isLoggedIn.value) {
-    next(homePath)
+    next(landing())
     return
+  }
+  if (to.path !== '/login') {
+    try { await auth.refresh() } catch {
+      auth.logout()
+      next('/login')
+      return
+    }
+    if (!allowed(to.path)) {
+      next(landing())
+      return
+    }
   }
   document.title = to.meta.title ? `${to.meta.title} - 知海 KnowSea` : '知海 KnowSea · 企业级 RAG 知识库平台'
   next()

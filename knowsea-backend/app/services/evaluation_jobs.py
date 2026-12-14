@@ -10,13 +10,14 @@ from time import monotonic
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.core.auth import AccessScope, scope_for_user
+from app.core.auth import AccessScope
 from app.core.config import settings
 from app.core.errors import BadRequestError
 from app.core.utils import new_id
 from app.db.base import SessionLocal
 from app.db.models import EvaluationCase, EvaluationRun, EvaluationSet, User
 from app.services import retrieval_config
+from app.services.access import eval_allowed, resolve
 from app.services.evaluation import evaluate_cases
 
 logger = logging.getLogger("knowsea.evaluation_jobs")
@@ -108,9 +109,9 @@ def _execute(run_id: str, stop: Event) -> None:
                 return
             if settings.auth_enabled:
                 user = db.get(User, run.requested_by) if run.requested_by else None
-                if user is None or not user.is_active or user.role != "admin":
+                if user is None or not user.is_active:
                     raise EvaluationStopped("提交者已没有运行评测的权限")
-                access = scope_for_user(user)
+                access = resolve(db,user)
             else:
                 access = AccessScope(user_id="dev", username="dev", role="admin", is_admin=True)
             eval_set = db.get(EvaluationSet, run.set_id)
@@ -121,6 +122,8 @@ def _execute(run_id: str, stop: Event) -> None:
             if not cases:
                 raise EvaluationStopped("评测集没有可用题目")
             kb_ids = list(eval_set.kb_ids or [])
+            if not eval_allowed(access,kb_ids):
+                raise EvaluationStopped('提交者已没有运行评测的权限')
             config = {**(run.config_snapshot or {}), "set_version": eval_set.version, "kb_ids": kb_ids}
             # 此后不再用加载评测题目的数据库会话。
         progress(0, case_count=len(cases))

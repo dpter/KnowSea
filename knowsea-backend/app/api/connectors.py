@@ -8,13 +8,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_scope, require_admin
+from app.api.deps import permission
 from app.core.auth import AccessScope
 from app.core.errors import ForbiddenError, NotFoundError
 from app.core.utils import new_id
 from app.db.base import get_db
 from app.db.models import Connector, KnowledgeBase, SyncRun
 from app.services import connectors
+from app.services.access import LEVELS, bind_task, limited, require
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
 
@@ -58,17 +59,17 @@ def _run_out(run: SyncRun) -> dict:
 
 
 @router.get("", summary="连接器列表")
-def list_connectors(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+def list_connectors(db: Session = Depends(get_db), scope: AccessScope = Depends(permission('connectors'))):
     kb_names = {kb.id: kb.name for kb in db.query(KnowledgeBase).all()}
     items = db.query(Connector).order_by(Connector.created_at.desc()).all()
     if not scope.is_admin:
-        items = [c for c in items if c.kb_id in set(scope.kb_ids or [])]
+        items = [c for c in items if c.kb_id in set(limited(scope,'connectors').kb_ids or [])]
     return [_serialize(db, c, kb_names) for c in items]
 
 
 @router.get("/sync-stats", summary="同步统计")
-def sync_stats(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
-    return connectors.connector_stats(db)
+def sync_stats(db: Session = Depends(get_db), scope: AccessScope = Depends(permission('connectors'))):
+    return connectors.connector_stats(db, limited(scope,'connectors').kb_ids)
 
 
 @router.get("/sync-runs", summary="最近的同步记录")
@@ -76,13 +77,13 @@ def list_sync_runs(
     connector_id: Optional[str] = None,
     limit: int = 50,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(current_scope),
+    scope: AccessScope = Depends(permission('connectors')),
 ):
     query = db.query(SyncRun).join(Connector, SyncRun.connector_id == Connector.id)
     if connector_id:
         query = query.filter(SyncRun.connector_id == connector_id)
     if not scope.is_admin:
-        query = query.filter(Connector.kb_id.in_(scope.kb_ids or [""]))
+        query = query.filter(Connector.kb_id.in_(limited(scope,'connectors').kb_ids or []))
     rows = query.order_by(SyncRun.created_at.desc()).limit(min(max(limit, 1), 200)).all()
     names = {c.id: c.name for c in db.query(Connector).all()}
     return [{**_run_out(r), "connector_name": names.get(r.connector_id, r.connector_id)} for r in rows]
@@ -92,8 +93,11 @@ def list_sync_runs(
 def create_connector(
     payload: ConnectorCreate,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(require_admin),
+    scope: AccessScope = Depends(permission('connectors')),
 ):
+    require(scope,'connectors',payload.kb_id)
+    if payload.security_level not in LEVELS or (scope.security_levels is not None and payload.security_level not in scope.security_levels):
+        raise ForbiddenError()
     connectors.ensure_knowledge_base(db, payload.kb_id)
     connectors.resolve_path(payload.path)
     item = Connector(
@@ -114,11 +118,12 @@ def update_connector(
     connector_id: str,
     payload: ConnectorUpdate,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(require_admin),
+    scope: AccessScope = Depends(permission('connectors')),
 ):
     item = db.get(Connector, connector_id)
     if not item:
         raise NotFoundError("connector", connector_id)
+    require(scope,'connectors',item.kb_id)
     if payload.path is not None and payload.path.strip() != item.path:
         connectors.resolve_path(payload.path)
         item.path = payload.path.strip()
@@ -138,11 +143,12 @@ def update_connector(
 def delete_connector(
     connector_id: str,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(require_admin),
+    scope: AccessScope = Depends(permission('connectors')),
 ):
     item = db.get(Connector, connector_id)
     if not item:
         raise NotFoundError("connector", connector_id)
+    require(scope,'connectors',item.kb_id)
     running = db.scalar(select(SyncRun.id).where(
         SyncRun.connector_id == connector_id, SyncRun.status == "running").limit(1))
     if running:
@@ -157,12 +163,14 @@ def delete_connector(
 def sync_connector(
     connector_id: str,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(require_admin),
+    scope: AccessScope = Depends(permission('connectors')),
 ):
     item = db.get(Connector, connector_id)
     if not item:
         raise NotFoundError("connector", connector_id)
+    require(scope,'connectors',item.kb_id)
     run = connectors.start_sync(db, item)
+    bind_task(db,run.id,scope,'connectors')
     db.commit()
     db.refresh(run)
     connectors.launch_sync(run)  # 提交之后再启动线程，线程才能读到这条同步记录
@@ -173,11 +181,12 @@ def sync_connector(
 def list_runs_of(
     connector_id: str,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(current_scope),
+    scope: AccessScope = Depends(permission('connectors')),
 ):
     item = db.get(Connector, connector_id)
     if not item:
         raise NotFoundError("connector", connector_id)
+    require(scope,'connectors',item.kb_id)
     # 同步记录会暴露源端目录路径与文件名，必须按连接器所属知识库校验可见范围
     if not scope.is_admin and scope.kb_ids is not None and item.kb_id not in set(scope.kb_ids):
         raise ForbiddenError(f"无权访问知识库：{item.kb_id}")
