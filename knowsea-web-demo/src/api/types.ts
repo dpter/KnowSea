@@ -146,6 +146,8 @@ export interface ChunkItem {
   embedding_model?: string | null
   retrieval_note?: string | null
   images: string[]
+  edited_by?: string | null
+  edited_at?: string | null
   document_title?: string
   kb_name?: string
   created_at: string
@@ -334,22 +336,145 @@ export interface RetrievalConfigItem extends RetrievalDepth {
   configured: boolean
 }
 
+export type EvaluationRunStatus = 'queued' | 'running' | 'completed' | 'failed'
+
 export interface EvalRunItem {
   id: string
   set_id: string
   config_snapshot: Record<string, any>
-  recall_at_5: number
-  mrr: number
-  hit_rate: number
-  groundedness: number
-  answer_relevancy: number
-  context_precision: number
-  context_recall: number
-  refusal_accuracy: number
-  case_count: number
-  duration_ms: number
-  status: string
+  recall_at_5: number | null
+  mrr: number | null
+  hit_rate: number | null
+  groundedness: number | null
+  answer_relevancy: number | null
+  context_precision: number | null
+  context_recall: number | null
+  refusal_accuracy: number | null
+  case_count: number | null
+  duration_ms: number | null
+  status: EvaluationRunStatus
   created_at: string
+  completed_cases: number | null
+  error_message: string | null
+}
+
+export interface EvalCase {
+  id: string
+  set_id?: string
+  question: string
+  expected_answer?: string | null
+  expected_docs: string[]
+  should_refuse: boolean
+  tags?: string[]
+}
+
+export interface EvalSetDetail extends EvaluationSetItem {
+  case_count: number
+  refuse_count: number
+}
+
+export interface EvalCaseDetail {
+  case_id: string
+  question: string
+  expected_docs: string[]
+  hits?: { chunk_id: string; document_title: string; score: number }[]
+  rank?: number | null
+  answer: string
+  refused: boolean
+  should_refuse: boolean
+  scores?: Record<string, number | string | null> | null
+}
+
+export interface EvalRunDetail extends EvalRunItem {
+  metrics: Record<string, number | null>
+  details: EvalCaseDetail[]
+}
+
+export interface FeedbackDetail {
+  id: string
+  source: string
+  question: string
+  answer?: string | null
+  citations: any[]
+  feedback_type: string
+  issue_type?: string | null
+  priority: string
+  status: string
+  kb_id?: string | null
+  handler?: string | null
+  resolution?: string | null
+  backflow_target?: string | null
+  eval_case_id?: string | null
+  handled_at?: string | null
+  created_at: string
+}
+
+export interface FeedbackStats {
+  total: number
+  pending: number
+  processing: number
+  backflowed: number
+  ignored: number
+  backflowed_7d: number
+  high_priority: number
+  by_issue_type: Record<string, number>
+  pending_by_type: Record<string, number>
+  by_channel: { evalset: number; document: number; manual: number }
+  kb_names: Record<string, string>
+}
+
+export interface FeedbackUpdate {
+  status?: 'processing' | 'backflowed' | 'ignored'
+  issue_type?: string
+  priority?: '高' | '中' | '低'
+  resolution?: string
+  backflow?: 'evalset' | 'document'
+  set_id?: string
+  expected_answer?: string
+  should_refuse?: boolean
+}
+
+export interface ConnectorItem {
+  id: string
+  name: string
+  kind: string
+  kb_id: string
+  kb_name: string
+  path: string
+  recursive: boolean
+  status: string
+  security_level: string
+  department?: string | null
+  tags: string[]
+  document_count: number
+  last_sync_at: string | null
+  last_sync_status: string | null
+  created_by?: string | null
+  created_at: string
+}
+
+export interface SyncRunItem {
+  id: string
+  connector_id: string
+  connector_name?: string
+  status: string
+  scanned: number
+  created: number
+  updated: number
+  unchanged: number
+  duplicates: number
+  rejected: number
+  message?: string | null
+  duration_ms: number
+  created_at: string
+}
+
+export interface SyncStats {
+  runs_today: number
+  created_today: number
+  updated_today: number
+  failed_today: number
+  running: number
 }
 
 export interface EvaluationSetItem {

@@ -57,8 +57,8 @@ export const menuGroups: MenuGroup[] = [
     children: [
       { id: 'sources', title: '数据源接入', icon: 'UploadFilled', pages: [
         { id: 'upload', title: '文件上传', icon: 'UploadFilled', view: 'upload' },
-        { id: 'connectors', title: '业务连接器', icon: 'Link' },
-        { id: 'sync', title: '同步任务', icon: 'Refresh' },
+        { id: 'connectors', title: '业务连接器', icon: 'Link', view: 'connectors' },
+        { id: 'sync', title: '同步任务', icon: 'Refresh', view: 'sync' },
       ] },
       { id: 'knowledge', title: '知识库', icon: 'FolderOpened', pages: [
         { id: 'list', title: '知识库列表', icon: 'FolderOpened' },
@@ -107,15 +107,15 @@ export const menuGroups: MenuGroup[] = [
     id: 'evaluation', letter: 'E', title: '评测与沉淀',
     children: [
       { id: 'center', title: '评测中心', icon: 'DocumentChecked', pages: [
-        { id: 'sets', title: '评测集', icon: 'Collection' },
-        { id: 'retrieval', title: '检索评测', icon: 'Search' },
-        { id: 'generation', title: '生成评测', icon: 'MagicStick' },
-        { id: 'reports', title: '评测报告', icon: 'PieChart' },
+        { id: 'sets', title: '评测集', icon: 'Collection', view: 'evalSets' },
+        { id: 'retrieval', title: '检索评测', icon: 'Search', view: 'evalRetrieval' },
+        { id: 'generation', title: '生成评测', icon: 'MagicStick', view: 'evalGeneration' },
+        { id: 'reports', title: '评测报告', icon: 'PieChart', view: 'evalReports' },
       ] },
       { id: 'feedback', title: '复核回流', icon: 'RefreshRight', pages: [
-        { id: 'queue', title: '待复核队列', icon: 'ListChecks' },
-        { id: 'calibrate', title: '校准动作', icon: 'EditPen' },
-        { id: 'backflow', title: '回流入库', icon: 'Promotion' },
+        { id: 'queue', title: '待复核队列', icon: 'ListChecks', view: 'fbQueue' },
+        { id: 'calibrate', title: '校准动作', icon: 'EditPen', view: 'fbCalibrate' },
+        { id: 'backflow', title: '回流入库', icon: 'Promotion', view: 'fbBackflow' },
       ] },
     ],
   },

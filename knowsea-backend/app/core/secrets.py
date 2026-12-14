@@ -15,6 +15,7 @@ import base64
 import hashlib
 import logging
 import os
+from functools import lru_cache
 
 from Crypto.Cipher import AES
 
@@ -26,8 +27,13 @@ _PREFIX = "v1"
 _INFO = b"knowsea-model-api-key"
 
 
+@lru_cache(maxsize=1)
 def _key() -> bytes:
-    """由令牌密钥派生独立的 32 字节加密密钥，不与签名共用同一把原始密钥。"""
+    """由令牌密钥派生独立的 32 字节加密密钥，不与签名共用同一把原始密钥。
+
+    PBKDF2 十二万次迭代单次约 50-100ms，而派生结果在进程内恒定，
+    不缓存会让每次解析模型路由都白付一遍这个开销。
+    """
     return hashlib.pbkdf2_hmac("sha256", token_secret(), _INFO, 120_000, dklen=32)
 
 

@@ -32,13 +32,17 @@ from app.services.rerank import reciprocal_rank_fusion, rerank_docs, set_rerank_
 
 logger = logging.getLogger("knowsea.retrieval")
 
-# 通道权重：稠密负责语义，稀疏负责精确术语，默认等权
-ROUTE_WEIGHTS = {
-    "dense": settings.dense_route_weight,
-    "sparse": settings.sparse_route_weight,
-    "keyword": 1.0,
-    "default": 1.0,
-}
+def _route_weight(name: str) -> float:
+    """通道权重：稠密负责语义，稀疏负责精确术语，默认等权。
+
+    每次调用都从 settings 读，不在模块导入时固化成字典——
+    否则改配置后必须重启进程才生效，与"档位配置免重启"的设计相矛盾。
+    """
+    if name == "dense":
+        return settings.dense_route_weight
+    if name == "sparse":
+        return settings.sparse_route_weight
+    return 1.0
 
 # 允许的元数据过滤键：白名单，避免任意字段被拼进查询
 _FILTER_FIELDS = {
@@ -84,6 +88,76 @@ def _apply_filters(stmt, filters: dict | None):
         stmt = stmt.where(or_(Document.valid_to.is_(None), Document.valid_to == "",
                               Document.valid_to >= today))
     return stmt
+
+
+def _expand_sections(db: Session, top: list[RetrievedChunk], max_chars: int) -> None:
+    """父子切片的"父"：为每个命中切片补上同一章节内相邻的已发布切片正文。
+
+    检索和重排都只看小切片（命中准），大模型读到的是它所在的整段（看得全）。
+    父块不单独存储：同一文档里章节路径相同的切片就是它的兄弟，按顺序就近取，
+    直到用完字数预算。引用仍指向命中的小切片，页码和章节保持精确。
+    """
+    if not top or max_chars <= 0:
+        return
+    # 只捞命中切片所在的那几个章节，不按文档全量捞：
+    # 实测单个文档最多 592 个切片，按文档捞会把上千条正文读进内存，
+    # 是检索热路径上最贵的一步；章节维度通常只有几条到几十条
+    wanted = {(item.document_id, item.section_path) for item in top if item.section_path}
+    if not wanted:
+        return
+    document_ids = list({document_id for document_id, _ in wanted})
+    section_paths = list({section for _, section in wanted})
+    rows = db.execute(
+        select(Chunk).join(Document, Chunk.document_id == Document.id).where(
+            Chunk.document_id.in_(document_ids),
+            Chunk.section_path.in_(section_paths),
+            published_chunk(),
+        )
+    ).scalars().all()
+
+    # 上面的 IN 组合是笛卡尔超集，按 (文档, 章节) 精确分组后才使用
+    by_section: dict[tuple[str, str | None], list[Chunk]] = {}
+    for row in rows:
+        by_section.setdefault((row.document_id, row.section_path), []).append(row)
+    for siblings in by_section.values():
+        siblings.sort(key=lambda c: (c.block_order if c.block_order is not None else 0, c.id))
+
+    for item in top:
+        siblings = by_section.get((item.document_id, item.section_path))
+        if not siblings or len(siblings) < 2:
+            continue
+        positions = [index for index, c in enumerate(siblings) if c.id == item.chunk_id]
+        if not positions:
+            continue
+        position = positions[0]
+        chosen: list[Chunk] = []
+        used = 0
+        before, after = position - 1, position + 1
+        while before >= 0 or after < len(siblings):
+            # 两侧交替扩展，每次取距离最近的一片；距离相同时 min 比较下标，
+            # 前文下标更小所以优先取前文（tests/test_chunk_governance.py 锁定了这个行为）
+            options = []
+            if after < len(siblings):
+                options.append((after - position, after))
+            if before >= 0:
+                options.append((position - before, before))
+            target = min(options)[1]
+            length = len(siblings[target].content or "")
+            if used + length > max_chars:
+                if target == after:
+                    after = len(siblings)
+                else:
+                    before = -1
+                continue
+            chosen.append(siblings[target])
+            used += length
+            if target == after:
+                after += 1
+            else:
+                before -= 1
+        if chosen:
+            chosen.sort(key=lambda c: c.block_order if c.block_order is not None else 0)
+            item.section_context = "\n\n".join(c.content for c in chosen)
 
 
 class RetrievalService:
@@ -164,6 +238,7 @@ class RetrievalService:
                     entry["routes"][route_name] = {"score": item.score, "rank": rank}
 
             candidates: list[RetrievedChunk] = []
+            min_quality = settings.retrieval_min_quality
             for chunk_id, entry in per_chunk.items():
                 dense = entry["routes"].get("dense")
                 # 阈值只对可比量纲的稠密分生效；稀疏分是词法内积，不能与余弦阈值比较
@@ -171,6 +246,9 @@ class RetrievalService:
                     if not entry["routes"].get("sparse"):
                         continue
                 chunk = entry["chunk"]
+                # 质量分门槛：入库时算出来的分数必须真的影响召回，否则只是页面上的装饰数字
+                if min_quality > 0 and (chunk.quality_score or 0.0) < min_quality:
+                    continue
                 primary = dense or next(iter(entry["routes"].values()))
                 candidates.append(RetrievedChunk(
                     chunk_id=chunk.id,
@@ -203,7 +281,7 @@ class RetrievalService:
                 # 保持该通道自身的排名顺序
                 rank_of = {item.chunk_id: rank for rank, item in enumerate(hits, start=1)}
                 ordered.sort(key=lambda d: rank_of.get(d["chunk_id"], 10 ** 6))
-                weight = ROUTE_WEIGHTS.get(route_name, 1.0)
+                weight = _route_weight(route_name)
                 groups.append((ordered, weight))
                 route_stats.append(RouteStat(name=route_name, hit_count=len(ordered), weight=weight))
 
@@ -229,6 +307,10 @@ class RetrievalService:
                     ),
                 })
                 top.append(item)
+
+            # 重排只看小切片；确定最终结果后，再为每条补上所在章节的相邻正文
+            if request.expand_context if request.expand_context is not None else settings.parent_context_enabled:
+                _expand_sections(db, top, settings.parent_context_max_chars)
 
         return SearchResponse(
             query=request.query,

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ logger = logging.getLogger("knowsea.embedding")
 
 _model: Any = None
 _model_tried = False
+_model_lock = threading.Lock()
 
 
 class SidecarEmbedding:
@@ -66,8 +68,18 @@ def get_bge_m3_ef() -> Any | None:
     global _model, _model_tried
     if _model_tried:
         return _model
-    _model_tried = True
+    with _model_lock:
+        # 双检，且必须"先加载、后置位"：并发入库线程若读到 tried=True 而 model 仍是 None，
+        # 会静默拿不到向量，最终报一个误导性的 EMBEDDING_INCOMPLETE；
+        # 没有锁时还可能同时载入两份 BGE-M3（每份约 2GB 内存）
+        if _model_tried:
+            return _model
+        _model = _load_bge_m3()
+        _model_tried = True
+    return _model
 
+
+def _load_bge_m3() -> Any | None:
     try:
         from pymilvus.model.hybrid import BGEM3EmbeddingFunction
     except ImportError:
@@ -87,16 +99,16 @@ def get_bge_m3_ef() -> Any | None:
             )
 
         try:
-            _model = _init(device)
+            model = _init(device)
             logger.info("BGE-M3 模型初始化成功：%s（%s）", model_name, device)
-            return _model
+            return model
         except Exception as exc:
             if device.startswith("cuda"):
                 logger.warning("BGE-M3 在 %s 初始化失败，改试 CPU：%s", device, safe_str(exc))
                 try:
-                    _model = _init("cpu")
+                    model = _init("cpu")
                     logger.info("BGE-M3 模型初始化成功：%s（cpu）", model_name)
-                    return _model
+                    return model
                 except Exception as cpu_exc:
                     logger.warning("BGE-M3 CPU 初始化也失败：%s", safe_str(cpu_exc))
             else:
@@ -109,18 +121,16 @@ def get_bge_m3_ef() -> Any | None:
                 "Embedding sidecar Python 不存在：%s", settings.embedding_sidecar_python
             )
         else:
-            _model = SidecarEmbedding(
-                settings.embedding_sidecar_python,
-                settings.embedding_sidecar_root,
-            )
             logger.info(
                 "Embedding 使用 dataset_rag sidecar：%s", settings.embedding_sidecar_python
             )
-            return _model
+            return SidecarEmbedding(
+                settings.embedding_sidecar_python,
+                settings.embedding_sidecar_root,
+            )
 
     logger.info("BGE-M3 不可用，向量化已跳过")
-    _model = None
-    return _model
+    return None
 
 
 def _sparse_to_dicts(sparse: Any, count: int) -> list[dict[int, float]]:

@@ -16,15 +16,14 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
-from app.core.config import settings
 from app.core.logging_utils import safe_str
-from app.core.utils import new_id
-from app.db.models import EvaluationCase, EvaluationRun, EvaluationSet
+from app.db.models import EvaluationCase
 from app.lm.llm import LLMError, complete_json, llm_available
 from app.schemas.retrieval import SearchRequest
 from app.services.chat import answer_from_chunks
@@ -54,9 +53,7 @@ JUDGE_PROMPT = """你是 RAG 系统评测裁判。根据给定信息打分，严
 
 
 def _judge(question: str, answer: str, context: str, expected: str) -> dict[str, Any] | None:
-    """调用裁判模型；不可用或失败时返回 None。"""
-    if not llm_available("judge"):
-        return None
+    """调用裁判模型；失败时返回 None。调用方负责先确认裁判可用。"""
     payload = (
         f"【问题】\n{question}\n\n【参考资料】\n{context or '（无）'}\n\n"
         f"【系统答案】\n{answer}\n\n【期望答案】\n{expected or '（无）'}"
@@ -88,15 +85,19 @@ def _mean(values: list[float]) -> float:
     return round(sum(values) / len(values), 4) if values else 0.0
 
 
-def run_evaluation(
-    db: Session,
-    eval_set: EvaluationSet,
+def evaluate_cases(
+    cases: list[EvaluationCase],
+    kb_ids: list[str],
     config_snapshot: dict[str, Any],
-    access: AccessScope | None = None,
-) -> EvaluationRun:
-    """对评测集跑一遍真实检索与生成，并落库指标。"""
-    cases = db.query(EvaluationCase).filter(EvaluationCase.set_id == eval_set.id).all()
+    access: AccessScope,
+    session_factory: Callable[[], Session],
+    on_progress: Callable[[int], None],
+) -> dict[str, Any]:
+    """计算检索及生成指标；用例是已脱离会话的快照，由调用方管理任务状态。"""
     started = time.perf_counter()
+    # 裁判可用性只探测一次：llm_available 会解析模型调用链，
+    # 放在循环里等于每个用例都白付一遍路由查询和密钥派生
+    judge_ready = llm_available("judge")
 
     # 配置快照必须真正影响检索，否则"换档位再评测"只是换个标签。
     # 快照来自表单：{"depth": "fast"} 或 {"depth": "deep", "top_k": 10}。
@@ -119,23 +120,27 @@ def run_evaluation(
     refusal_flags: list[float] = []
     details: list[dict[str, Any]] = []
 
-    for case in cases:
+    for index_done, case in enumerate(cases, start=1):
         expected = {str(x) for x in (case.expected_docs or [])}
         request = SearchRequest(
             query=case.question,
-            knowledge_base_ids=list(eval_set.kb_ids or []),
+            knowledge_base_ids=kb_ids,
             top_k=int(effective["top_k"]),
             threshold=float(effective["threshold"]),
             recall_depth=int(effective["recall_depth"]),
             rerank_enabled=bool(effective["rerank_enabled"]),
         )
-        result = retriever.search(db, request, access=access)
+        # 生成、裁判可能耗时很长，进入远程模型调用前归还检索使用的连接。
+        with session_factory() as db:
+            result = retriever.search(db, request, access=access)
         chunks = result.chunks
 
-        # 检索指标：按期望文档去重后计算，同一个文档的多个切片不能重复加分
-        # （否则一个文档命中 3 个切片、期望 2 个文档时会算出 Recall = 1.5）
+        # 检索指标按期望文档去重后计算，同一个文档的多个切片不能重复加分
+        # （否则一个文档命中 3 个切片、期望 2 个文档时会算出 Recall = 1.5）。
+        # 只看前 TOP_K 条：字段名叫 recall_at_5，就不能拿 top_k=8/12 的结果去算，
+        # 否则换档位评测时指标口径会跟着漂，历次趋势没法比
         matched_docs: dict[str, int] = {}
-        for index, chunk in enumerate(chunks, start=1):
+        for index, chunk in enumerate(chunks[:TOP_K], start=1):
             for target in expected:
                 if (chunk.chunk_id == target or chunk.document_id == target
                         or chunk.document_title == target):
@@ -145,13 +150,13 @@ def run_evaluation(
             hit_flags.append(1.0 if matched_docs else 0.0)
             recall_hits.append(len(matched_docs) / len(expected))
             reciprocal_ranks.append(1.0 / min(ranks) if ranks else 0.0)
-
         generation = answer_from_chunks(case.question, chunks)
         context = "\n\n".join(
             f"[{i}] 《{c.document_title}》\n{c.content}" for i, c in enumerate(generation.used, start=1)
         )
 
-        scores = _judge(case.question, generation.answer, context, case.expected_answer or "")
+        scores = _judge(case.question, generation.answer, context,
+                        case.expected_answer or "") if judge_ready else None
         if scores:
             for key in judge_scores:
                 if scores.get(key) is not None:
@@ -166,6 +171,10 @@ def run_evaluation(
             "question": case.question,
             "expected_docs": sorted(expected),
             "retrieved": [c.chunk_id for c in chunks],
+            # 逐条明细用：实际召回的前几条和正确来源的最好排名，便于区分"没召回"与"排序靠后"
+            "hits": [{"chunk_id": c.chunk_id, "document_title": c.document_title, "score": c.score}
+                     for c in chunks[:TOP_K]],
+            "rank": min(matched_docs.values()) if matched_docs else None,
             "routes": [r.name for r in result.routes],
             "rerank_applied": result.rerank_applied,
             "answer": generation.answer[:500],
@@ -173,11 +182,10 @@ def run_evaluation(
             "should_refuse": expect_refuse,
             "scores": scores,
         })
+        on_progress(index_done)
 
     duration_ms = int((time.perf_counter() - started) * 1000)
-    run = EvaluationRun(
-        id=new_id("run"),
-        set_id=eval_set.id,
+    return dict(
         config_snapshot={**config_snapshot, "effective": effective},
         recall_at_5=_mean(recall_hits),
         mrr=_mean(reciprocal_ranks),
@@ -190,13 +198,4 @@ def run_evaluation(
         case_count=len(cases),
         duration_ms=duration_ms,
         details=details,
-        status="completed",
     )
-    db.add(run)
-    db.commit()
-    db.refresh(run)
-    logger.info(
-        "评测完成：set=%s cases=%d recall@5=%.3f mrr=%.3f faithfulness=%.3f 拒答准确率=%.3f",
-        eval_set.id, len(cases), run.recall_at_5, run.mrr, run.groundedness, run.refusal_accuracy,
-    )
-    return run

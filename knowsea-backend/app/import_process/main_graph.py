@@ -22,9 +22,11 @@ from app.import_process.source import restore_source, supported_suffixes
 from app.integrations.parsers import get_parser
 from app.integrations.parsers.base import ParsedDocument
 from app.integrations.parsers.mineru import MinerUParser
+from app.integrations.parsers.office import OFFICE_SUFFIXES, OfficeParser
 from app.integrations.parsers.stub import StubParser
 from app.integrations.vectorstores import get_vector_store
 from app.lm.embedding import generate_embeddings
+from app.services.chunk_quality import build_search_text, score_chunk
 from app.services.chunking import chunk_blocks
 from app.services.tables import strip_image_refs
 
@@ -115,6 +117,14 @@ class ImportRun:
 
         return self.parsed_result(parsed)
 
+    def parse_office(self, state: ImportState) -> ImportState:
+        self.stage("parsing", "在本地解析 Word / Excel / PPT，保留章节与表格")
+        try:
+            parsed = OfficeParser().parse(state["source"], display_name=self.document.title)
+        except ValueError as exc:
+            raise WorkflowError("INVALID_OFFICE_FILE", str(exc)) from exc
+        return self.parsed_result(parsed)
+
     def enhance_images(self, state: ImportState) -> ImportState:
         from app.import_process.images import enrich_images
         self.stage("image_enrichment", "为解析出的图片生成检索辅助描述")
@@ -157,6 +167,7 @@ class ImportRun:
             raise WorkflowError("EMPTY_PARSE_RESULT", "未解析到可入库的内容")
 
         image_count = 0
+        scores: list[float] = []
         for order, record in enumerate(records):
             block = record["block"]
             images = [
@@ -165,19 +176,24 @@ class ImportRun:
                 for ref in dict.fromkeys(record["refs"]) if ref in stored_images
             ]
             image_count += len(images)
+            section_path = (block.section_path or "")[:255] or None
+            scores.append(score_chunk(record["body"], section_path, record["note"]))
             self.db.add(Chunk(
                 id=new_id("ck", 32), document_id=self.document.id, kb_id=self.document.kb_id,
                 content=record["body"],
-                search_text="\n".join(filter(None, (
-                    self.document.title, block.section_path, record["note"], record["body"]))),
+                search_text=build_search_text(self.document.title, section_path, record["note"], record["body"]),
                 retrieval_note=record["note"],
                 image_refs=images,
-                page_no=block.page_no, section_path=(block.section_path or "")[:255] or None,
+                page_no=block.page_no, section_path=section_path,
                 block_order=order, block_type=block.block_type,
                 tags=list(self.document.tags or []), vector_status="pending",
+                quality_score=scores[-1],
                 ingest_revision=self.revision,
             ))
+        low = sum(1 for value in scores if value < 0.5)
         detail = f"切分完成：暂存 {len(records)} 个切片，发布前不可检索"
+        if low:
+            detail += f"，其中 {low} 个质量分偏低，可在切片管理中查看"
         if settings.context_enrichment_enabled:
             detail += f"，其中 {enriched} 个已补情境说明"
         if image_count:
@@ -208,7 +224,7 @@ class ImportRun:
                 object_uri = upload_bytes_to_minio(payload, key, content_type=content_type)
             except Exception as exc:
                 failed += 1
-                logger.warning("图片写入对象存储失败：%s", type(exc).__name__)
+                self.log(f"图片写入对象存储失败：{type(exc).__name__}", "WARNING")
                 continue
             stored[ref] = {"name": f"{hashlib.sha1(ref.encode('utf-8')).hexdigest()[:10]}-{name}",
                            "object_uri": object_uri}
@@ -307,16 +323,24 @@ class ImportRun:
         return {}
 
 
+def _parse_route(state: ImportState) -> str:
+    suffix = state["source"].suffix.lower()
+    if suffix == ".pdf":
+        return "pdf"
+    return "office" if suffix in OFFICE_SUFFIXES else "text"
+
+
 def build_import_graph(run: ImportRun):
     graph = StateGraph(ImportState)
-    for name in ("entry", "parse_pdf", "parse_text", "enhance_images", "split", "embed", "index", "publish"):
+    for name in ("entry", "parse_pdf", "parse_text", "parse_office", "enhance_images", "split", "embed",
+                 "index", "publish"):
         graph.add_node(name, getattr(run, name))
     graph.add_edge(START, "entry")
-    graph.add_conditional_edges("entry", lambda s: "pdf" if s["source"].suffix == ".pdf" else "text",
-                                {"pdf": "parse_pdf", "text": "parse_text"})
+    graph.add_conditional_edges("entry", _parse_route,
+                                {"pdf": "parse_pdf", "text": "parse_text", "office": "parse_office"})
     def image_route(state: ImportState) -> str:
         return "images" if settings.ingest_image_enrichment and state["parsed"].images else "split"
-    for node in ("parse_pdf", "parse_text"):
+    for node in ("parse_pdf", "parse_text", "parse_office"):
         graph.add_conditional_edges(node, image_route, {"images": "enhance_images", "split": "split"})
     graph.add_edge("enhance_images", "split")
     graph.add_conditional_edges("split", lambda _: "index" if settings.vector_store == "keyword" else "embed",

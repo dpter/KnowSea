@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+from contextvars import ContextVar
 from typing import Any
 
 from app.core.config import settings
@@ -19,6 +21,7 @@ logger = logging.getLogger("knowsea.rerank")
 
 _reranker: Any = None
 _reranker_tried = False
+_reranker_lock = threading.Lock()
 
 
 def get_reranker_model() -> Any | None:
@@ -26,8 +29,18 @@ def get_reranker_model() -> Any | None:
     global _reranker, _reranker_tried
     if _reranker_tried:
         return _reranker
-    _reranker_tried = True
+    with _reranker_lock:
+        # 双检，且必须"先加载、后置位"：启动预热与首批请求并发时，
+        # 先置位会让后来的请求读到 tried=True 而模型仍是 None，静默跳过重排，
+        # 表现为同一个问题在启动后前几秒和之后排序结果不一致
+        if _reranker_tried:
+            return _reranker
+        _reranker = _load_reranker()
+        _reranker_tried = True
+    return _reranker
 
+
+def _load_reranker() -> Any | None:
     if not settings.rerank_enabled:
         logger.info("重排已通过 RERANK_ENABLED 关闭")
         return None
@@ -41,7 +54,7 @@ def get_reranker_model() -> Any | None:
     model_name = settings.bge_reranker_large or "BAAI/bge-reranker-v2-m3"
     device = settings.bge_reranker_device or "cpu"
     try:
-        _reranker = FlagReranker(
+        reranker = FlagReranker(
             model_name_or_path=model_name,
             devices=device,
             use_fp16=settings.bge_reranker_fp16,
@@ -50,11 +63,11 @@ def get_reranker_model() -> Any | None:
             # 归一化成 0-1 概率：断崖阈值和拒答阈值都依赖可比量纲，原始 logit 无界
             normalize=True,
         )
-        logger.info("BGE Reranker 初始化成功：%s（%s）", model_name, device)
     except Exception as exc:
         logger.warning("BGE Reranker 初始化失败，将跳过重排：%s", safe_str(exc))
-        _reranker = None
-    return _reranker
+        return None
+    logger.info("BGE Reranker 初始化成功：%s（%s）", model_name, device)
+    return reranker
 
 
 def reciprocal_rank_fusion(
@@ -112,20 +125,20 @@ def _clip(text: str) -> str:
 
 
 # 单次检索的重排开关覆盖；None 表示用全局配置。
-# 用上下文变量而非函数参数，避免破坏已有的 mock 与调用约定。
-_request_rerank_override: bool | None = None
+# 必须是 ContextVar 而非模块级变量：问答接口是同步 def，跑在 AnyIO 线程池里，
+# 用全局变量会让并发请求互相覆盖开关，A 请求关掉重排会导致 B 请求也不重排。
+_request_rerank_override: ContextVar[bool | None] = ContextVar("rerank_override", default=None)
 
 
 def set_rerank_override(value: bool | None) -> None:
-    global _request_rerank_override
-    _request_rerank_override = value
+    _request_rerank_override.set(value)
 
 
 def rerank_docs(question: str, docs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
     """有模型时重排并动态截断；返回 (结果, 是否真的应用了重排)。"""
     if not docs or not question:
         return docs, False
-    if _request_rerank_override is False:
+    if _request_rerank_override.get() is False:
         return docs, False
     model = get_reranker_model()
     if model is None:

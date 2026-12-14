@@ -16,6 +16,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
@@ -23,19 +24,19 @@ from app.core.config import settings
 from app.core.injection import detect, sanitize
 from app.core.logging_utils import safe_str
 from app.core.utils import Timer, new_id
-from app.db.models import ChatMessage, ChatSession, Feedback
+from app.db.models import ChatMessage, ChatSession, Chunk, Feedback
 from app.lm.llm import LLMError, complete_with_info, llm_available
 from app.lm.registry import resolve
 from app.schemas.chat import (
     ChatRequest, ChatResponse, Citation, FeedbackCreate, TraceStep,
 )
 from app.schemas.retrieval import RetrievedChunk, SearchRequest
+from app.services import retrieval_config
 from app.services.query_understanding import QueryPlan, understand
 from app.services.retrieval import retriever
 
 logger = logging.getLogger("knowsea.chat")
 
-MIN_CONFIDENCE = settings.min_confidence  # 低于该分数视为无有效依据（.env 可配）
 REFUSAL_NO_EVIDENCE = (
     "抱歉，当前知识库中没有找到可以支持回答该问题的资料。"
     "建议补充相关资料或转人工处理。"
@@ -96,6 +97,11 @@ def _build_context(chunks: list[RetrievedChunk]) -> tuple[str, list[RetrievedChu
         location = _loc(chunk.page_no, chunk.section_path)
         body = sanitize(chunk.content)
         lines = [f"[{index}] 文档《{chunk.document_title}》{location}", body]
+        # 父子切片：同一章节内相邻的原文，帮助模型读懂代词和省略的主语
+        if chunk.section_context and not (
+            settings.prompt_injection_guard and detect(chunk.section_context)
+        ):
+            lines.append(f"（同章节相邻原文）：{sanitize(chunk.section_context)}")
         # 机器生成的图文摘要要明确标注来源，避免被当成原文引用
         if chunk.retrieval_note:
             lines.append(f"（机器生成的检索辅助说明，非原文）：{sanitize(chunk.retrieval_note)}")
@@ -147,6 +153,7 @@ class Generation:
     used: list[RetrievedChunk]
     model: str
     blocked: int = 0
+    tokens: int = 0
     notes: list[str] = field(default_factory=list)
 
 
@@ -160,7 +167,8 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
                           used=[], model="none", notes=["无候选切片"])
 
     confidence = chunks[0].rerank_score if chunks[0].rerank_score is not None else chunks[0].score
-    # 每次调用都读配置，运行时调整阈值立即生效
+    # 阈值读的是 settings 单例：进程启动时从 .env 载入，改 .env 必须重启才生效。
+    # 需要免重启调整的只有存库的检索档位配置（见 retrieval_config）
     threshold = settings.min_confidence
     if confidence < threshold:
         return Generation(answer=REFUSAL_NO_EVIDENCE, refused=True, refuse_reason="低接地分",
@@ -177,9 +185,10 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
                           blocked=blocked, notes=notes)
 
     model_name = resolve("chat").model
+    tokens = 0
     if llm_available("chat"):
         try:
-            answer, used_model = complete_with_info(
+            answer, used_model, tokens = complete_with_info(
                 [
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": USER_TEMPLATE.format(
@@ -203,7 +212,7 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
         notes.append("未配置大模型，降级回放原文")
 
     return Generation(answer=answer, refused=False, refuse_reason=None, used=used,
-                      model=model_name, blocked=blocked, notes=notes)
+                      model=model_name, blocked=blocked, tokens=tokens, notes=notes)
 
 
 def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -> ChatResponse:
@@ -230,15 +239,32 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
                             citations=[], retrieved=[], trace=trace,
                             token=0, confidence=0.0, timer=timer, access=access)
 
-        search_result = retriever.search(db, SearchRequest(
+        # 按知识库解析检索档位（fast / standard / deep）。少了这一步，
+        # 检索配置页上选的档位只对检索调试接口和评测生效，问答主链路完全用不到。
+        # 档位决定 top_k / recall_depth / threshold / rerank_enabled；
+        # mode 与过滤条件仍来自请求。
+        search_request = SearchRequest(
             query=plan.rewritten,
             knowledge_base_ids=request.knowledge_base_ids,
             top_k=request.top_k,
             mode=request.mode,
             filters=plan.filters,
-        ), access=access)
+        )
+        kb_id = request.knowledge_base_ids[0] if request.knowledge_base_ids else None
+        if kb_id:
+            search_request = retrieval_config.apply_to_search(
+                retrieval_config.resolve(kb_id, db), search_request)
+        search_result = retriever.search(db, search_request, access=access)
 
         chunks = search_result.chunks
+        if chunks:
+            # 命中计数是"从未命中"治理指标唯一的数据来源，不记就永远是 0。
+            # coalesce 兜住历史行：补列时没有默认值，旧数据这一列可能是 NULL
+            db.execute(
+                update(Chunk)
+                .where(Chunk.id.in_([c.chunk_id for c in chunks]))
+                .values(hit_count=func.coalesce(Chunk.hit_count, 0) + 1)
+            )
         best = chunks[0].score if chunks else 0.0
         # 重排分数更能反映"这条证据能不能回答问题"，优先用它判断接地性
         confidence = chunks[0].rerank_score if chunks and chunks[0].rerank_score is not None else best
@@ -278,7 +304,8 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
 
     return _persist(db, request, answer, refused=False, refuse_reason=None,
                     citations=citations, retrieved=used, trace=trace,
-                    token=len(answer) * 2, confidence=confidence, timer=timer,
+                    # token 用接口返回的真实 usage，不用 len(answer)*2 估算值冒充
+                    token=generation.tokens, confidence=confidence, timer=timer,
                     access=access, model=generation.model)
 
 

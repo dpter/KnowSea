@@ -10,6 +10,11 @@ from app.db.base import get_db
 from app.db.models import User
 
 
+def _is_image_request(request: Request) -> bool:
+    """只有图片读取接口允许从查询参数取令牌：<img src> 带不了请求头。"""
+    return "/images/" in request.url.path
+
+
 def current_scope(request: Request, db: Session = Depends(get_db)) -> AccessScope:
     """解析令牌并返回访问范围。
 
@@ -19,7 +24,7 @@ def current_scope(request: Request, db: Session = Depends(get_db)) -> AccessScop
         # 仅本地调试使用；生产环境必须打开鉴权
         return AccessScope(user_id="dev", username="dev", role="admin", is_admin=True)
 
-    payload = verify_token(extract_token(request))
+    payload = verify_token(extract_token(request, allow_query_param=_is_image_request(request)))
     if not payload:
         raise UnauthorizedError()
 

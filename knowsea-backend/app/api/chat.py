@@ -1,9 +1,10 @@
 """问答与反馈接口。"""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_scope
+from app.api.feedback import _serialize
 from app.core.auth import AccessScope
 from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import get_db
@@ -81,6 +82,10 @@ def submit_feedback(
 
 @router.get("/feedback", summary="反馈列表（待复核队列）")
 def list_feedback(
+    status: str | None = Query(None, description="按状态过滤，多个用逗号分隔；不传返回全部"),
+    issue_type: str | None = Query(None),
+    priority: str | None = Query(None),
+    kb_id: str | None = Query(None),
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
@@ -89,12 +94,15 @@ def list_feedback(
         # 普通用户只看自己可见知识库的反馈
         if scope.kb_ids is not None:
             query = query.filter(Feedback.kb_id.in_(scope.kb_ids or [""]))
+    if status:
+        wanted = [s.strip() for s in status.split(",") if s.strip()]
+        if wanted:
+            query = query.filter(Feedback.status.in_(wanted))
+    if issue_type:
+        query = query.filter(Feedback.issue_type == issue_type)
+    if priority:
+        query = query.filter(Feedback.priority == priority)
+    if kb_id:
+        query = query.filter(Feedback.kb_id == kb_id)
     items = query.order_by(Feedback.created_at.desc()).all()
-    return [
-        {
-            "id": f.id, "source": f.source, "question": f.question,
-            "feedback_type": f.feedback_type, "issue_type": f.issue_type,
-            "priority": f.priority, "status": f.status, "kb_id": f.kb_id,
-        }
-        for f in items
-    ]
+    return [_serialize(f) for f in items]

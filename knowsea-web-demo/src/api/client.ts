@@ -9,7 +9,8 @@
 
 export const API_PREFIX = '/api/v1'
 
-const TOKEN_KEY = 'knowsea_token'
+/** 令牌存储键：唯一来源，urls.ts 等模块从这里导入而不是各自硬编码 */
+export const TOKEN_KEY = 'knowsea_token'
 
 export class ApiError extends Error {
   constructor(

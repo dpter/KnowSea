@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { ChatDotRound, Promotion, Search, ArrowRight, Document, Star, Warning, RefreshRight } from '@element-plus/icons-vue'
 import { iconMap } from '@/data/menu'
-import { chatApi } from '@/api'
+import { chatApi, knowledgeApi } from '@/api'
 import { checkBackend } from '@/api/client'
+import { imgUrl } from '@/api/urls'
+import type { KnowledgeBase } from '@/api/types'
 
 interface Citation { doc: string; loc: string; quote: string; score: string; images?: string[] }
 interface TraceStep { name: string; detail: string; cost: string }
@@ -18,93 +19,35 @@ interface Message {
   feedback?: string
   refused?: boolean
   trace?: TraceStep[]
+  /** 请求失败时展示真实错误，不再用本地编造的答案兜底 */
+  error?: string
 }
+interface SessionItem { id: string; title: string; time: string; active: boolean }
 
-const kb = ref('客服 FAQ 库')
-const kbOptions = ['客服 FAQ 库', '工装设备库', '制度规范库', '产品手册库', 'HR 政策库']
-const kbIdByName: Record<string, string> = {
-  '客服 FAQ 库': 'kb-customer-faq',
-  '工装设备库': 'kb-equipment',
-  '制度规范库': 'kb-policy',
-}
+/** 空串代表「全部知识库」：请求时不携带 knowledge_base_ids 过滤 */
+const kb = ref('')
+const kbOptions = ref<KnowledgeBase[]>([])
 const apiOnline = ref<boolean | null>(null)
 const input = ref('')
 const messagesRef = ref<HTMLElement | null>(null)
 const drawer = ref(false)
 const activeMessage = ref<Message | null>(null)
-let msgId = 3
+let msgId = 1
 
-const sessions = ref<{ id: string | number; title: string; time: string; active: boolean }[]>([
-  { id: 1, title: '工单升级规则咨询', time: '今天 13:47', active: true },
-  { id: 2, title: '设备点检表下载', time: '今天 13:20', active: false },
-  { id: 3, title: '差旅报销标准', time: '昨天 16:05', active: false },
-])
+/** 后端在首轮提问后才返回 session_id，之后同一会话的消息都带上它才有真正的多轮上下文 */
+const currentSessionId = ref('')
 
-const messages = ref<Message[]>([
-  { id: 1, role: 'user', content: '工单超时如何升级处理？', time: '13:47:02' },
-  {
-    id: 2, role: 'assistant', time: '13:47:04',
-    content: '工单超时按以下规则升级处理：\n\n1. 工单创建后 30 分钟内未响应，自动升级至客服组长；\n2. 60 分钟内仍未处理，升级至客服主管；\n3. 涉及生产停线的紧急工单，立即通知值班经理并在群内同步。\n\n处理前请先查看历史工单，避免重复询问用户已提供的信息。',
-    citations: [
-      { doc: '工单处理 SOP.md', loc: '第 4 章 · 升级规则', quote: '工单超时 30 分钟未响应自动升级至组长，60 分钟升级至主管……', score: '0.91' },
-      { doc: '工单处理 SOP.md', loc: '第 3 章 · 响应规范', quote: '客服应在响应前先查看历史工单，避免重复询问……', score: '0.78' },
-    ],
-  },
-])
+/** 请求序号：切换 / 新建会话时递增，慢的旧响应回来后发现序号过期直接丢弃 */
+let reqSeq = 0
+
+// 初始为空：历史会话和消息全部来自后端接口，接口没数据就展示空状态，不冒充真实记录
+const sessions = ref<SessionItem[]>([])
+const messages = ref<Message[]>([])
 
 const quickQuestions = ['设备点检表在哪里下载？', '差旅报销标准是多少？', '设备报警 E027 怎么处理？', '今年年假天数是多少？']
 
-const traceStages = [
-  { name: '意图识别', detail: '业务咨询 / 流程规范', cost: '32ms' },
-  { name: '查询改写', detail: '同义扩展：超时 → 超时升级 / 响应时效', cost: '45ms' },
-  { name: '权限裁剪', detail: '当前用户可见 6 个知识库，过滤 0 个切片', cost: '12ms' },
-  { name: '混合召回', detail: '向量 Top-20 + BM25 Top-20 → 融合 32 条候选', cost: '186ms' },
-  { name: 'Cross-Encoder 重排', detail: 'bge-reranker-v2-m3，保留 Top-8', cost: '180ms' },
-  { name: '接地性校验', detail: 'Top-1 相似度 0.91 ≥ 阈值 0.62，通过', cost: '8ms' },
-  { name: '答案生成', detail: 'qwen-plus，强制引用来源，token 726', cost: '1.1s' },
-]
-
 function now() {
   return new Date().toLocaleTimeString('zh-CN', { hour12: false })
-}
-
-function answerFor(q: string): { content: string; citations: Citation[]; refused?: boolean } {
-  if (/年假|假期天数/.test(q)) {
-    return {
-      content: '抱歉，当前知识库中没有找到可以支持回答该问题的资料。年休假天数属于 HR 政策范畴，建议补充《员工休假管理制度》或转人工咨询人力资源部。',
-      citations: [], refused: true,
-    }
-  }
-  if (/点检|设备/.test(q)) {
-    return {
-      content: '设备点检表可在设备管理系统「资料下载」栏目获取，当前最新版本为 V3.2。\n\n点检按「日检—周检—月检」三级执行：日检由操作工班前完成，点检记录须在系统中留痕；发现异常立即上报班组长并挂起设备。',
-      citations: [
-        { doc: '设备点检表 V3.2.pdf', loc: 'P12 · 3.2 点检流程', quote: '设备点检应按「日检—周检—月检」三级执行，日检由操作工在班前完成……', score: '0.89' },
-        { doc: '设备点检表 V3.2.pdf', loc: 'P13 · 3.3 异常处理', quote: '点检记录须在系统中留痕，发现异常立即上报班组长并挂起设备……', score: '0.82' },
-      ],
-    }
-  }
-  if (/差旅|报销|住宿/.test(q)) {
-    return {
-      content: '差旅住宿标准为：一线城市每晚不超过 500 元，其他城市 350 元。超过标准的部分需提供书面说明并经部门负责人审批后方可报销。',
-      citations: [
-        { doc: '差旅管理制度 V2.1.docx', loc: 'P5 · 4.1 住宿', quote: '差旅住宿标准：一线城市每晚不超过 500 元，其他城市 350 元……', score: '0.88' },
-        { doc: '差旅管理制度 V2.1.docx', loc: 'P5 · 4.2 超标处理', quote: '超过标准部分需提供书面说明并经部门负责人审批后报销……', score: '0.81' },
-      ],
-    }
-  }
-  if (/E027|报警|故障/.test(q)) {
-    return {
-      content: '当前知识库中未找到 E027 报警代码的权威依据，无法给出可靠答案，避免误导现场操作。建议查阅设备原厂手册或联系设备工程师确认。',
-      citations: [], refused: true,
-    }
-  }
-  return {
-    content: '根据知识库中的标准流程，建议您先在对应业务系统中查询相关操作指引，或提供更具体的问题描述（如设备型号、单据类型），我可以进一步检索定位。',
-    citations: [
-      { doc: '客服 FAQ 库 · 常见问题汇编', loc: '第 2 章 · 业务咨询', quote: '常见问题处理流程与标准话术……', score: '0.72' },
-    ],
-  }
 }
 
 async function scrollBottom() {
@@ -112,23 +55,35 @@ async function scrollBottom() {
   if (messagesRef.value) messagesRef.value.scrollTop = messagesRef.value.scrollHeight
 }
 
+async function loadKnowledgeBases() {
+  try {
+    const res = await knowledgeApi.listKb({ size: 100 })
+    kbOptions.value = res.items.filter(k => k.status === 'active')
+  } catch (e: any) {
+    ElMessage.warning(`无法加载知识库列表：${e?.message || '请确认后端已启动'}`)
+  }
+}
+
 async function send(question?: string) {
   const q = (question ?? input.value).trim()
   if (!q) return
+  const seq = reqSeq
   input.value = ''
   messages.value.push({ id: msgId++, role: 'user', content: q, time: now() })
   const replyId = msgId++
-  messages.value.push({ id: replyId, role: 'assistant', content: '正在检索知识库并生成答案…', time: now(), thinking: true })
+  messages.value.push({ id: replyId, role: 'assistant', content: '', time: now(), thinking: true })
   scrollBottom()
 
   const msg = messages.value.find(m => m.id === replyId)!
   try {
-    // 优先调用真实后端：检索 → 接地性判断 → 引用 → 轨迹都来自接口
+    // 检索、接地性判断、引用和轨迹全部来自后端，失败时不再本地编造答案
     const result = await chatApi.completions({
       question: q,
-      knowledge_base_ids: kbIdByName[kb.value] ? [kbIdByName[kb.value]] : [],
+      knowledge_base_ids: kb.value ? [kb.value] : [],
+      session_id: currentSessionId.value || undefined,
       top_k: 8,
     })
+    if (seq !== reqSeq) return // 等待期间用户已切换 / 新建会话，此响应已过期
     apiOnline.value = true
     msg.content = result.answer
     msg.refused = result.refused
@@ -140,18 +95,21 @@ async function send(question?: string) {
       images: c.images || [],
     }))
     msg.trace = result.trace.map(t => ({ name: t.stage, detail: t.detail, cost: `${t.cost_ms}ms` }))
-  } catch (e) {
-    // 后端未启动时回退到本地模拟，保证页面仍能演示完整交互
+    if (!currentSessionId.value && result.session_id) {
+      // 首轮成功后后端才创建会话：记住真实 id，并把新会话补进左侧列表
+      currentSessionId.value = result.session_id
+      sessions.value.forEach(s => { s.active = false })
+      sessions.value.unshift({ id: result.session_id, title: q, time: '刚刚', active: true })
+    }
+  } catch (e: any) {
+    if (seq !== reqSeq) return
     apiOnline.value = false
-    const answer = answerFor(q)
-    msg.content = answer.content
-    msg.citations = answer.citations
-    msg.refused = answer.refused
-    ElMessage.warning('后端未连接，已使用本地演示回答')
+    msg.error = e?.message || '请求失败，请确认后端服务是否可用'
+    ElMessage.error(`问答请求失败：${msg.error}`)
     console.warn('[knowsea] chat API 调用失败：', e)
   } finally {
     msg.thinking = false
-    scrollBottom()
+    if (seq === reqSeq) scrollBottom()
   }
 }
 
@@ -160,41 +118,54 @@ const feedbackMap: Record<string, 'like' | 'dislike' | 'correct' | 'miss'> = {
 }
 
 async function feedback(msg: Message, type: string) {
-  msg.feedback = type
+  // 收藏只是本地标记，不调后端，其余类型必须等接口成功才提示已记录
+  if (type === '收藏') {
+    msg.feedback = type
+    ElMessage.success(`已记录反馈：${type}`)
+    return
+  }
+  const mapped = feedbackMap[type]
+  if (!mapped) return
   const idx = messages.value.findIndex(m => m.id === msg.id)
   const question = messages.value.slice(0, idx).reverse().find(m => m.role === 'user')?.content || ''
 
-  if (type !== '收藏' && feedbackMap[type]) {
-    try {
-      await chatApi.feedback({
-        question,
-        answer: msg.content,
-        feedback_type: feedbackMap[type],
-        kb_id: kbIdByName[kb.value],
-        issue_type: type === '转人工' ? '转人工' : undefined,
-      })
-      apiOnline.value = true
-    } catch (e) {
-      apiOnline.value = false
-      console.warn('[knowsea] 反馈提交失败，仅保留本地状态：', e)
-    }
+  try {
+    await chatApi.feedback({
+      question,
+      answer: msg.content,
+      feedback_type: mapped,
+      session_id: currentSessionId.value || undefined,
+      kb_id: kb.value || undefined,
+      issue_type: type === '转人工' ? '转人工' : undefined,
+    })
+    apiOnline.value = true
+    msg.feedback = type
+    ElMessage.success(type === '纠错' || type === '转人工' ? '已进入复核队列，感谢反馈' : `已记录反馈：${type}`)
+  } catch (e: any) {
+    apiOnline.value = false
+    // 失败时不点亮按钮、不弹成功提示，避免用户误以为反馈已被记录
+    ElMessage.error(`反馈提交失败：${e?.message || '未知错误'}`)
+    console.warn('[knowsea] 反馈提交失败：', e)
   }
-  ElMessage.success(type === '纠错' || type === '转人工' ? '已进入复核队列，感谢反馈' : `已记录反馈：${type}`)
 }
 
+/** 新建会话不伪造本地 id：清空上下文，等首轮提问后由后端返回真实 session_id */
 function newSession() {
+  reqSeq++ // 让旧会话仍在途的请求作废
+  currentSessionId.value = ''
   messages.value = []
   sessions.value.forEach(s => { s.active = false })
-  sessions.value.unshift({ id: Date.now(), title: '新会话', time: '刚刚', active: true } as any)
-  ElMessage.success('已创建新会话')
 }
 
-/** 切换历史会话时从后端拉取消息；失败则保留当前演示会话 */
-async function selectSession(session: { id: number | string; title: string }) {
+/** 切换历史会话时从后端拉取消息；过期响应按序号丢弃，避免覆盖新会话内容 */
+async function selectSession(session: SessionItem) {
+  const seq = ++reqSeq
   sessions.value.forEach(s => { s.active = s.id === session.id })
+  currentSessionId.value = session.id
+  messages.value = [] // 先清空，避免加载期间仍显示上一个会话的消息
   try {
-    const list = await chatApi.messages(String(session.id))
-    if (!list.length) return
+    const list = await chatApi.messages(session.id)
+    if (seq !== reqSeq) return
     messages.value = list.map((m, i) => ({
       id: i + 1,
       role: m.role,
@@ -210,7 +181,10 @@ async function selectSession(session: { id: number | string; title: string }) {
       feedback: m.feedback,
     }))
     apiOnline.value = true
-  } catch (e) {
+  } catch (e: any) {
+    if (seq !== reqSeq) return
+    apiOnline.value = false
+    ElMessage.error(`会话消息加载失败：${e?.message || '未知错误'}`)
     console.warn('[knowsea] 会话加载失败：', e)
   }
 }
@@ -223,25 +197,20 @@ function fmtTime(value?: string) {
     : date.toLocaleTimeString('zh-CN', { hour12: false })
 }
 
-/** <img> 无法带请求头，图片接口支持用查询参数传令牌 */
-function imgUrl(path: string) {
-  const token = localStorage.getItem('knowsea_token') || ''
-  if (!token || !path.startsWith('/')) return path
-  return `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
-}
-
 onMounted(async () => {
   apiOnline.value = await checkBackend()
   if (!apiOnline.value) return
+  await loadKnowledgeBases()
   try {
     const list = await chatApi.sessions()
-    if (list.length) {
-      sessions.value = list.map((s: any, i: number) => ({
-        id: s.id, title: s.title, time: i === 0 ? '今天' : '历史', active: i === 0,
-      }))
-      await selectSession(sessions.value[0])
-    }
-  } catch (e) {
+    // 无论是否为空都覆盖本地状态：后端没有会话时展示空态，而不是残留假历史
+    sessions.value = list.map((s: any, i: number) => ({
+      id: String(s.id), title: s.title, time: i === 0 ? '今天' : '历史', active: i === 0,
+    }))
+    if (sessions.value.length) await selectSession(sessions.value[0])
+  } catch (e: any) {
+    apiOnline.value = false
+    ElMessage.error(`会话列表加载失败：${e?.message || '未知错误'}`)
     console.warn('[knowsea] 会话列表加载失败：', e)
   }
 })
@@ -261,7 +230,8 @@ function showLatestTrace() {
 }
 
 const traceCitations = computed(() => activeMessage.value?.citations || [])
-const activeTrace = computed(() => activeMessage.value?.trace || traceStages)
+// 没有真实轨迹时展示空状态，不再用手写的阶段和耗时冒充执行记录
+const activeTrace = computed(() => activeMessage.value?.trace || [])
 const activeQuestion = computed(() => {
   if (!activeMessage.value) return ''
   const idx = messages.value.findIndex(m => m.id === activeMessage.value!.id)
@@ -277,10 +247,11 @@ const activeQuestion = computed(() => {
         <el-divider direction="vertical" />
         <span class="toolbar-label">知识库</span>
         <el-select v-model="kb" size="default" style="width: 180px">
-          <el-option v-for="k in kbOptions" :key="k" :label="k" :value="k" />
+          <el-option label="全部知识库" value="" />
+          <el-option v-for="k in kbOptions" :key="k.id" :label="k.name" :value="k.id" />
         </el-select>
-        <el-tag v-if="apiOnline !== null" :type="apiOnline ? 'success' : 'warning'" effect="light" size="small" class="kb-status">
-          {{ apiOnline ? '后端已连接' : '演示模式' }}
+        <el-tag v-if="apiOnline !== null" :type="apiOnline ? 'success' : 'danger'" effect="light" size="small" class="kb-status">
+          {{ apiOnline ? '后端已连接' : '后端未连接' }}
         </el-tag>
       </div>
       <div>
@@ -296,6 +267,7 @@ const activeQuestion = computed(() => {
           <el-icon><component :is="iconMap.ChatDotRound" /></el-icon>
           <div class="session-info"><div class="session-name">{{ s.title }}</div><div class="session-time">{{ s.time }}</div></div>
         </div>
+        <div v-if="!sessions.length" class="sessions-empty">暂无历史会话，从右侧提问开始</div>
         <div class="sessions-tip">当前演示支持多轮上下文与引用溯源</div>
       </div>
 
@@ -317,7 +289,9 @@ const activeQuestion = computed(() => {
               <div class="msg-bubble" :class="{ thinking: m.thinking, refused: m.refused }">
                 <template v-if="m.thinking"><span class="typing"><i></i><i></i><i></i></span> 正在检索知识库并生成答案…</template>
                 <template v-else>
-                  <div class="answer-text">{{ m.content }}</div>
+                  <el-alert v-if="m.error" class="msg-error" type="error" :closable="false" show-icon
+                    title="本次回答失败" :description="m.error" />
+                  <div v-if="m.content" class="answer-text">{{ m.content }}</div>
                   <div v-if="m.refused" class="refuse-badge"><el-icon><component :is="iconMap.WarningFilled" /></el-icon> 无依据拒答 · 未调用大模型硬编</div>
                   <div v-if="m.citations?.length" class="citations">
                     <div class="citations-label">引用来源（{{ m.citations.length }}）</div>
@@ -333,7 +307,7 @@ const activeQuestion = computed(() => {
                   </div>
                 </template>
               </div>
-              <div v-if="m.role === 'assistant' && !m.thinking" class="msg-actions">
+              <div v-if="m.role === 'assistant' && !m.thinking && !m.error" class="msg-actions">
                 <el-button link size="small" :type="m.feedback === '赞' ? 'success' : undefined" @click="feedback(m, '赞')">👍 有用</el-button>
                 <el-button link size="small" :type="m.feedback === '踩' ? 'danger' : undefined" @click="feedback(m, '踩')">👎 没用</el-button>
                 <el-button link size="small" @click="feedback(m, '纠错')">纠错</el-button>
@@ -370,12 +344,13 @@ const activeQuestion = computed(() => {
         </div>
         <div class="drawer-block">
           <div class="drawer-title">检索链路</div>
-          <el-timeline>
+          <el-timeline v-if="activeTrace.length">
             <el-timeline-item v-for="s in activeTrace" :key="s.name" :timestamp="s.cost" placement="top" type="primary">
               <div class="trace-name">{{ s.name }}</div>
               <div class="trace-detail">{{ s.detail }}</div>
             </el-timeline-item>
           </el-timeline>
+          <el-empty v-else description="本次问答未记录执行轨迹" :image-size="60" />
         </div>
         <div class="drawer-block">
           <div class="drawer-title">召回切片（Top-2）</div>

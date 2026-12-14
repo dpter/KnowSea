@@ -7,11 +7,16 @@
 }
 """
 
+import logging
 from typing import Any
 
 from fastapi import Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+from app.core.config import settings
+
+logger = logging.getLogger("knowsea.errors")
 
 
 class APIError(Exception):
@@ -80,16 +85,29 @@ async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
     )
 
 
+def _validation_details(exc: RequestValidationError) -> list[dict[str, Any]]:
+    # 自定义校验器的错误详情里带有异常对象，不能直接转 JSON
+    details = []
+    for item in exc.errors():
+        context = item.get("ctx")
+        if isinstance(context, dict) and "error" in context:
+            item = {**item, "ctx": {key: value for key, value in context.items() if key != "error"}}
+        details.append(item)
+    return details
+
+
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content=_payload("VALIDATION_ERROR", "请求参数校验失败", request, exc.errors()),
+        content=_payload("VALIDATION_ERROR", "请求参数校验失败", request, _validation_details(exc)),
     )
 
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    # 练手阶段先把原始错误返回方便调试；生产环境应改为记录日志并返回泛化信息。
+    # 原始异常只进日志：直接回给客户端会泄露连接串、文件路径与内部实现细节
+    logger.exception("未处理异常：%s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content=_payload("INTERNAL_ERROR", "服务内部错误", request, str(exc)),
+        content=_payload("INTERNAL_ERROR", "服务内部错误", request,
+                         str(exc) if settings.debug else None),
     )

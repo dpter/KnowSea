@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.common import ORMModel
 
@@ -117,6 +117,21 @@ class ChunkOut(ORMModel):
     embedding_model: Optional[str]
     retrieval_note: Optional[str] = None
     images: list[str] = Field(default_factory=list)
+    edited_by: Optional[str] = Field(default=None, description="最近一次人工修改人；为空表示仍是解析原文")
+    edited_at: Optional[datetime] = None
+
+
+class ChunkUpdate(BaseModel):
+    """人工修改切片正文：保存后重算质量分并重新向量化。"""
+
+    content: str = Field(min_length=1, max_length=8000)
+
+    @field_validator("content")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("切片正文不能为空")
+        return value.strip()
 
 
 class JobStageOut(BaseModel):

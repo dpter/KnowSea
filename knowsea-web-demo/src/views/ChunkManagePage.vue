@@ -61,6 +61,36 @@ function summary(v: string | number) {
   return String(v ?? 0)
 }
 
+const quality = (v: number | null | undefined) =>
+  v === null || v === undefined || Number(v) === 0 ? '—' : Number(v).toFixed(2)
+
+const editor = reactive({ visible: false, saving: false, row: null as ChunkItem | null, content: '' })
+
+function openEditor(row: ChunkItem) {
+  editor.row = row
+  editor.content = row.content
+  editor.visible = true
+}
+
+async function saveEditor() {
+  if (!editor.row) return
+  editor.saving = true
+  try {
+    const saved = await documentApi.updateChunk(editor.row.id, { content: editor.content })
+    editor.visible = false
+    if (saved.vector_status === 'ready') {
+      ElMessage.success('切片已保存，并已重新向量化')
+    } else {
+      ElMessage.warning('正文已保存，但向量更新失败：该切片在重新保存前不参与检索')
+    }
+    await load()
+  } catch (e: any) {
+    ElMessage.error(`保存失败：${e?.message || '未知错误'}`)
+  } finally {
+    editor.saving = false
+  }
+}
+
 onMounted(() => {
   const docId = String(route.query.document_id || '')
   if (docId) filters.document_id = docId
@@ -73,7 +103,7 @@ onMounted(() => {
     <div class="page-heading">
       <div>
         <h1>切片管理</h1>
-        <p>查看已发布切片的内容、定位、质量分与命中情况；数据来自业务库，越权知识库的切片不会出现在列表里。</p>
+        <p>查看已发布切片的内容、定位、质量分与命中情况，可直接修改错字和不通顺的切片；数据来自业务库，越权知识库的切片不会出现在列表里。</p>
       </div>
       <el-button @click="load">刷新</el-button>
     </div>
@@ -126,8 +156,11 @@ onMounted(() => {
         <el-table-column label="标签" width="130" show-overflow-tooltip>
           <template #default="{ row }">{{ (row.tags || []).join(', ') || '—' }}</template>
         </el-table-column>
-        <el-table-column label="质量分" width="90">
-          <template #default="{ row }">{{ row.quality_score }}</template>
+        <el-table-column label="质量分" width="130">
+          <template #default="{ row }">
+            {{ quality(row.quality_score) }}
+            <el-tag v-if="row.edited_by" size="small" effect="plain" type="info">已编辑</el-tag>
+          </template>
         </el-table-column>
         <el-table-column label="命中" width="80">
           <template #default="{ row }">{{ row.hit_count }}</template>
@@ -137,6 +170,12 @@ onMounted(() => {
             <el-tag size="small" effect="light" :type="statusType(row.vector_status)">
               {{ row.vector_status }}
             </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="80" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" :disabled="row.vector_status !== 'ready'"
+              @click="openEditor(row)">编辑</el-button>
           </template>
         </el-table-column>
         <el-table-column v-if="false" label="图片" width="60">
@@ -150,6 +189,21 @@ onMounted(() => {
       </div>
       <div v-if="!rows.length && !loading" class="empty">没有符合条件的切片</div>
     </el-card>
+
+    <el-dialog v-model="editor.visible" title="编辑切片正文" width="640px" :close-on-click-modal="false">
+      <div v-if="editor.row" class="edit-meta">
+        <span>{{ editor.row.document_title || editor.row.document_id }}</span>
+        <span>{{ editor.row.page_no ? `P${editor.row.page_no}` : '' }}{{ editor.row.section_path ? ` / ${editor.row.section_path}` : '' }}</span>
+      </div>
+      <el-input v-model="editor.content" type="textarea" :rows="10" maxlength="8000" show-word-limit />
+      <p class="edit-hint">
+        保存后会重算质量分，并只对这一片重新向量化，检索立即生效。文档重新入库时，这里的内容会被解析结果覆盖。
+      </p>
+      <template #footer>
+        <el-button @click="editor.visible = false">取消</el-button>
+        <el-button type="primary" :loading="editor.saving" :disabled="!editor.content.trim()" @click="saveEditor">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -162,6 +216,8 @@ onMounted(() => {
 .pager { display: flex; justify-content: flex-end; margin-top: 14px; }
 .empty { color: var(--el-text-color-placeholder); font-size: 13px; padding: 16px 0; text-align: center; }
 .mono { font-family: monospace; font-size: 12px; }
+.edit-meta { display: flex; gap: 12px; font-size: 12px; color: var(--el-text-color-secondary); margin-bottom: 10px; }
+.edit-hint { margin: 10px 0 0; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6; }
 .ok { color: var(--el-color-success); }
 .warn { color: var(--el-color-warning); }
 .info { color: var(--el-color-info); }

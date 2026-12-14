@@ -1,0 +1,211 @@
+"""本地目录连接器：扫描目录里的受支持文件，登记为 connector 来源文档并入库。
+
+与手动上传共用同一套受管原件、去重和入库流程，区别只在来源：
+  - 文档 source_type = "connector"，original path 记录在 origin_uri，用来识别"同一个文件"；
+  - 文件内容变化（哈希不同）时，旧文档置为停用并停止召回，新内容作为新文档入库；
+  - 目录里已删除的文件不会自动下线（避免误删知识），需要时在文档管理里手动停用。
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import threading
+import time
+from pathlib import Path
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import BASE_DIR, settings
+from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.utils import new_id
+from app.db.base import SessionLocal
+from app.db.models import Connector, Document, KnowledgeBase, SyncRun
+from app.import_process.source import BUFFER_SIZE, stage_upload, supported_suffixes
+from app.services.ingest import enqueue, process_document
+
+logger = logging.getLogger("knowsea.connector")
+
+
+def resolve_path(raw: str) -> Path:
+    """校验并解析来源目录：必须存在且是目录；配置了允许的根目录时必须位于其中。"""
+    path = Path(raw.strip().strip('"'))
+    path = (path if path.is_absolute() else BASE_DIR / path).resolve()
+    if not path.is_dir():
+        raise BadRequestError("目录不存在或不是文件夹", code="CONNECTOR_PATH_INVALID")
+    roots = [r.strip() for r in settings.connector_allowed_roots.split(",") if r.strip()]
+    if roots and not any(path.is_relative_to(Path(r).resolve()) for r in roots):
+        raise BadRequestError("该目录不在允许同步的范围内", code="CONNECTOR_PATH_FORBIDDEN")
+    return path
+
+
+def scan(root: Path, recursive: bool) -> list[Path]:
+    suffixes = supported_suffixes()
+    candidates = root.rglob("*") if recursive else root.glob("*")
+    files = []
+    for item in sorted(candidates):
+        name = item.name
+        # 跳过 Office 临时文件、隐藏文件和不支持的格式
+        if (not item.is_file() or name.startswith(("~$", ".~")) or name.startswith(".")
+                or item.suffix.lower() not in suffixes):
+            continue
+        files.append(item)
+    return files
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _ingest_file(db: Session, connector: Connector, path: Path, counts: dict[str, int]) -> tuple[str, str] | None:
+    """处理一个文件并更新计数；返回需要执行的 (任务ID, 文档ID) 或 None。"""
+    if path.stat().st_size > settings.max_upload_mb * BUFFER_SIZE:
+        counts["rejected"] += 1
+        return None
+    digest = _digest(path)
+    kb_id = connector.kb_id
+    origin = str(path)
+    previous = db.scalar(select(Document).where(
+        Document.kb_id == kb_id, Document.source_type == "connector", Document.origin_uri == origin,
+    ).order_by(Document.created_at.desc()).limit(1))
+    if previous is not None:
+        if previous.content_hash == digest:
+            counts["unchanged"] += 1
+            return None
+        if previous.active_job_id:
+            counts["unchanged"] += 1  # 上一版还在处理，等它结束再同步
+            return None
+    elif db.scalar(select(Document.id).where(Document.kb_id == kb_id, Document.managed_hash == digest).limit(1)):
+        counts["duplicates"] += 1
+        return None
+
+    document_id = new_id("doc", 32)
+    staged = None
+    committed = False
+    try:
+        with path.open("rb") as stream:
+            staged, _, size = stage_upload(stream, path.name, document_id,
+                                           settings.max_upload_mb * BUFFER_SIZE)
+        document = Document(
+            id=document_id, kb_id=kb_id, title=path.name, source_type="connector", source_uri=str(staged),
+            origin_uri=origin, connector_id=connector.id, status="uploaded", department=connector.department,
+            security_level=connector.security_level, tags=list(connector.tags or []),
+            uploader=f"connector:{connector.name}", content_hash=digest, managed_hash=digest,
+            file_size=size, chunk_count=0,
+        )
+        db.add(document)
+        job = enqueue(db, document, f"connector:{connector.name}")
+        if previous is not None:
+            # 旧版本停止召回；原件与切片保留，可在文档管理中查看
+            previous.status = "inactive"
+        db.commit()
+        committed = True
+    except IntegrityError:
+        db.rollback()
+        counts["duplicates"] += 1
+    except Exception as exc:
+        db.rollback()
+        logger.warning("连接器文件登记失败：%s（%s）", path.name, type(exc).__name__)
+        counts["rejected"] += 1
+    finally:
+        if staged is not None and not committed:
+            staged.unlink(missing_ok=True)
+    if not committed:
+        return None
+    counts["updated" if previous is not None else "created"] += 1
+    return job.id, document_id
+
+
+def run_sync(connector_id: str, run_id: str) -> None:
+    """执行一次同步（在后台线程中运行）。"""
+    started = time.perf_counter()
+    counts = {key: 0 for key in ("scanned", "created", "updated", "unchanged", "duplicates", "rejected")}
+    pending: list[tuple[str, str]] = []
+    message = None
+    with SessionLocal() as db:
+        connector = db.get(Connector, connector_id)
+        run = db.get(SyncRun, run_id)
+        if connector is None or run is None:
+            return
+        try:
+            files = scan(resolve_path(connector.path), connector.recursive)
+            counts["scanned"] = len(files)
+            for path in files:
+                outcome = _ingest_file(db, connector, path, counts)
+                if outcome:
+                    pending.append(outcome)
+        except Exception as exc:
+            run.status = "failed"
+            message = f"同步中断：{type(exc).__name__}"
+            logger.exception("连接器同步失败：connector=%s", connector_id)
+        else:
+            run.status = "success"
+        for key, value in counts.items():
+            setattr(run, key, value)
+        run.message = message
+        run.duration_ms = int((time.perf_counter() - started) * 1000)
+        connector.last_sync_at, connector.last_sync_status = run.created_at, run.status
+        db.commit()
+    # 入库任务串行执行，避免一次同步把模型和向量库打满
+    for job_id, document_id in pending:
+        process_document(job_id, document_id)
+
+
+def start_sync(db: Session, connector: Connector) -> SyncRun:
+    """登记一次同步；调用方提交后再调用 launch_sync 在后台执行。"""
+    if connector.status != "active":
+        raise ConflictError("连接器已停用", code="CONNECTOR_PAUSED")
+    resolve_path(connector.path)  # 目录失效时直接报错，不留下失败的同步记录
+    running = db.scalar(select(SyncRun.id).where(
+        SyncRun.connector_id == connector.id, SyncRun.status == "running").limit(1))
+    if running:
+        raise ConflictError("该连接器正在同步中", code="SYNC_RUNNING")
+    run = SyncRun(id=new_id("sync", 16), connector_id=connector.id, status="running")
+    db.add(run)
+    db.flush()
+    return run
+
+
+def launch_sync(run: SyncRun) -> None:
+    """在后台线程执行同步。必须在同步记录提交之后调用，否则线程里读不到这条记录。"""
+    threading.Thread(target=run_sync, args=(run.connector_id, run.id), name=f"sync-{run.id}", daemon=True).start()
+
+
+def close_stale_runs(db: Session) -> int:
+    """启动时把上次进程退出时留下的"同步中"记录标记为失败。"""
+    stale = db.scalars(select(SyncRun).where(SyncRun.status == "running")).all()
+    for run in stale:
+        run.status, run.message = "failed", "服务重启，同步被中断；可重新执行同步"
+    if stale:
+        db.commit()
+    return len(stale)
+
+
+def connector_stats(db: Session) -> dict:
+    today = func.date(SyncRun.created_at)
+    runs = db.query(SyncRun).filter(today == func.date(func.now())).all()
+    return {
+        "runs_today": len(runs),
+        "created_today": sum(r.created for r in runs),
+        "updated_today": sum(r.updated for r in runs),
+        "failed_today": sum(1 for r in runs if r.status == "failed"),
+        "running": sum(1 for r in db.query(SyncRun).filter(SyncRun.status == "running").all()),
+    }
+
+
+def document_count(db: Session, connector: Connector) -> int:
+    """该连接器同步进来、且未删除的文档数。"""
+    return db.scalar(select(func.count(Document.id)).where(
+        Document.kb_id == connector.kb_id, Document.connector_id == connector.id,
+        Document.status != "deleted")) or 0
+
+
+def ensure_knowledge_base(db: Session, kb_id: str) -> KnowledgeBase:
+    kb = db.get(KnowledgeBase, kb_id)
+    if not kb:
+        raise NotFoundError("knowledge_base", kb_id)
+    if kb.status != "active":
+        raise ConflictError("目标知识库未启用", code="KB_NOT_ACTIVE")
+    return kb

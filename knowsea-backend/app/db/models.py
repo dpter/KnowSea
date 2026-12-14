@@ -104,6 +104,8 @@ class Document(TimestampMixin, Base):
     object_uri: Mapped[Optional[str]] = mapped_column(String(512))
     active_revision: Mapped[Optional[str]] = mapped_column(String(64))
     active_job_id: Mapped[Optional[str]] = mapped_column(String(64))
+    origin_uri: Mapped[Optional[str]] = mapped_column(String(512), comment="连接器来源文件在源端的原始路径；上传文件为空")
+    connector_id: Mapped[Optional[str]] = mapped_column(String(64), comment="同步进来的连接器ID；上传文件为空")
     content_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, comment="文件SHA-256，用于去重")
     file_size: Mapped[int] = mapped_column(BigInteger, default=0, comment="原件字节数")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, comment="切片数量")
@@ -138,6 +140,8 @@ class Chunk(TimestampMixin, Base):
     vector_status: Mapped[str] = mapped_column(String(20), default="ready", comment="向量状态：ready/pending/failed")
     vector_id: Mapped[Optional[str]] = mapped_column(String(64), comment="向量库中的实体ID")
     embedding_model: Mapped[Optional[str]] = mapped_column(String(64), comment="生成向量所用Embedding模型版本")
+    edited_by: Mapped[Optional[str]] = mapped_column(String(64), comment="最近一次人工修改切片正文的人；为空表示仍是解析原文")
+    edited_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="最近一次人工修改时间；文档重新入库后修改会被覆盖")
 
     document: Mapped[Document] = relationship(back_populates="chunks")
 
@@ -218,6 +222,10 @@ class Feedback(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(32), default="pending", comment="状态：pending/processing/backflowed/ignored")
     kb_id: Mapped[Optional[str]] = mapped_column(String(64), comment="关联知识库ID，便于定位")
     handler: Mapped[Optional[str]] = mapped_column(String(64), comment="处理人")
+    resolution: Mapped[Optional[str]] = mapped_column(String(1000), comment="处理说明：人工判定结论与执行的动作")
+    backflow_target: Mapped[Optional[str]] = mapped_column(String(32), comment="回流去向：evalset评测集/document重新入库/manual线下处理")
+    eval_case_id: Mapped[Optional[str]] = mapped_column(String(64), comment="转为评测用例时生成的用例ID")
+    handled_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="最近一次处理完成时间")
 
 
 class EvaluationSet(TimestampMixin, Base):
@@ -269,7 +277,51 @@ class EvaluationRun(TimestampMixin, Base):
     case_count: Mapped[int] = mapped_column(Integer, default=0, comment="参与评测的用例数")
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, comment="评测总耗时")
     details: Mapped[list] = mapped_column(JSON, default=list, comment="逐用例明细，JSON数组")
-    status: Mapped[str] = mapped_column(String(20), default="completed", comment="状态：running/completed/failed")
+    status: Mapped[str] = mapped_column(String(20), default="completed", comment="状态：queued/running/completed/failed")
+    requested_by: Mapped[Optional[str]] = mapped_column(String(64), comment="提交评测的用户ID")
+    completed_cases: Mapped[Optional[int]] = mapped_column(Integer, comment="已评测的题目数")
+    error_message: Mapped[Optional[str]] = mapped_column(String(255), comment="可向客户端展示的失败原因")
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="后台任务租约失效时间（UTC）")
+
+
+class Connector(TimestampMixin, Base):
+    """数据连接器：从一个外部来源把文件同步进知识库。"""
+
+    __tablename__ = "connectors"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "连接器表：外部数据来源及其同步配置"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="连接器ID")
+    name: Mapped[str] = mapped_column(String(128), comment="连接器名称")
+    kind: Mapped[str] = mapped_column(String(32), default="local_dir", comment="类型：local_dir本地目录")
+    kb_id: Mapped[str] = mapped_column(ForeignKey("knowledge_bases.id"), comment="同步到哪个知识库")
+    path: Mapped[str] = mapped_column(String(512), comment="来源路径或地址")
+    recursive: Mapped[bool] = mapped_column(Boolean, default=True, comment="是否包含子目录")
+    status: Mapped[str] = mapped_column(String(20), default="active", comment="状态：active启用/paused停用")
+    security_level: Mapped[str] = mapped_column(String(20), default="内部", comment="同步进来的文档密级")
+    department: Mapped[Optional[str]] = mapped_column(String(64), comment="同步进来的文档归属部门")
+    tags: Mapped[list] = mapped_column(JSON, default=list, comment="同步进来的文档标签")
+    last_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="上次同步开始时间")
+    last_sync_status: Mapped[Optional[str]] = mapped_column(String(20), comment="上次同步结果：success/failed")
+    created_by: Mapped[Optional[str]] = mapped_column(String(64), comment="创建人")
+
+
+class SyncRun(TimestampMixin, Base):
+    """一次同步的执行记录。"""
+
+    __tablename__ = "sync_runs"
+    __table_args__ = {**TABLE_OPTIONS, "comment": "同步记录表：每次同步扫描到的文件及处理结果"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="同步ID")
+    connector_id: Mapped[str] = mapped_column(ForeignKey("connectors.id"), index=True, comment="连接器ID")
+    status: Mapped[str] = mapped_column(String(20), default="running", comment="状态：running/success/failed")
+    scanned: Mapped[int] = mapped_column(Integer, default=0, comment="扫描到的文件数")
+    created: Mapped[int] = mapped_column(Integer, default=0, comment="新增入库的文档数")
+    updated: Mapped[int] = mapped_column(Integer, default=0, comment="内容变化后重新入库的文档数")
+    unchanged: Mapped[int] = mapped_column(Integer, default=0, comment="内容未变的文档数")
+    duplicates: Mapped[int] = mapped_column(Integer, default=0, comment="与库内已有文件内容相同的数量")
+    rejected: Mapped[int] = mapped_column(Integer, default=0, comment="格式或大小不符合要求的文件数")
+    message: Mapped[Optional[str]] = mapped_column(Text, comment="失败原因或摘要")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, comment="耗时（毫秒）")
 
 
 class RetrievalConfig(TimestampMixin, Base):

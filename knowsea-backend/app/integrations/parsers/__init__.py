@@ -2,6 +2,7 @@
 
 from app.integrations.parsers.base import ParsedDocument, Parser
 from app.integrations.parsers.mineru import MinerUParser
+from app.integrations.parsers.office import OfficeParser
 from app.integrations.parsers.stub import StubParser
 
 
@@ -19,4 +20,4 @@ def get_parser() -> Parser:
     return StubParser()
 
 
-__all__ = ["Parser", "ParsedDocument", "StubParser", "MinerUParser", "get_parser"]
+__all__ = ["Parser", "ParsedDocument", "StubParser", "MinerUParser", "OfficeParser", "get_parser"]

@@ -41,9 +41,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         seed_all(db)
         seed_users(db)
         seed_models(db)
+    # 补算历史切片质量分、恢复上次被中断的入库任务；任何失败都不影响启动
+    from app.services.job_resume import startup_maintenance
+
+    maintenance = startup_maintenance()
+    if any(maintenance.values()):
+        logger.info("启动维护完成：%s", maintenance)
     # 预热向量与重排模型：首问从 11s 降到 300ms 以内
     threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
-    yield
+    from app.services.evaluation_jobs import run_worker
+
+    stop_evaluation = threading.Event()
+    threading.Thread(target=run_worker, args=(stop_evaluation,), name="evaluation-worker", daemon=True).start()
+    try:
+        yield
+    finally:
+        stop_evaluation.set()
 
 
 def _warmup_models() -> None:
@@ -72,7 +85,9 @@ app = FastAPI(
 # 跨域：让前端 5173 端口能直接调用
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list or ["*"],
+    # 配空时回落到显式本地来源，绝不退化成 "*"：通配符加 allow_credentials 会被浏览器拒绝，
+    # 且等于对任意站点开放带凭证的跨域调用
+    allow_origins=settings.cors_origin_list or ["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

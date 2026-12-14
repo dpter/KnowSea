@@ -179,6 +179,7 @@ body {
 .session-info { min-width: 0; }
 .session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .session-time { color: #98a2b3; font-size: 10px; margin-top: 2px; }
+.sessions-empty { padding: 14px 10px; color: #98a2b3; font-size: 12px; text-align: center; }
 .sessions-tip { margin-top: auto; padding-top: 10px; border-top: 1px dashed var(--ks-border); color: #98a2b3; font-size: 11px; line-height: 1.5; }
 .chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 .messages { flex: 1; overflow-y: auto; padding: 20px 24px; }
@@ -198,6 +199,8 @@ body {
 .message-row.user .msg-bubble { background: #2f6bff; color: #fff; border-radius: 12px 4px 12px 12px; }
 .msg-bubble.thinking { color: #98a2b3; }
 .answer-text { white-space: pre-line; }
+.msg-error { margin: 2px 0; }
+.msg-error .el-alert__description { font-size: 12px; }
 .refuse-badge { margin-top: 10px; display: inline-flex; align-items: center; gap: 5px; color: #d92d20; background: #fef3f2; padding: 4px 9px; border-radius: 5px; font-size: 11px; }
 .citations { margin-top: 12px; padding-top: 10px; border-top: 1px dashed #d8dee9; }
 .citations-label { font-size: 11px; color: #98a2b3; margin-bottom: 6px; }

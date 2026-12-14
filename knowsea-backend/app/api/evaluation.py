@@ -1,10 +1,11 @@
 """评测集与评测任务接口（真实计算检索与生成指标）。"""
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func
+from sqlalchemy.orm import Session, defer
 
-from app.api.deps import current_scope, require_admin
+from app.api.deps import require_admin
 from app.core.auth import AccessScope
 from app.core.errors import NotFoundError
 from app.core.utils import new_id
@@ -13,7 +14,7 @@ from app.db.models import EvaluationCase, EvaluationRun, EvaluationSet
 from app.schemas.evaluation import (
     EvaluationRunOut, EvaluationRunRequest, EvaluationSetCreate, EvaluationSetOut,
 )
-from app.services.evaluation import run_evaluation
+from app.services.evaluation_jobs import enqueue_evaluation
 
 router = APIRouter(prefix="/evaluation-sets", tags=["evaluation"])
 
@@ -26,12 +27,53 @@ class EvaluationCaseCreate(BaseModel):
     should_refuse: bool = False
 
 
-@router.get("", response_model=list[EvaluationSetOut], summary="评测集列表")
+@router.get("", summary="评测集列表")
 def list_sets(
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(current_scope),
+    scope: AccessScope = Depends(require_admin),
 ):
-    return [EvaluationSetOut.model_validate(s) for s in db.query(EvaluationSet).all()]
+    counts = db.query(
+        EvaluationCase.set_id.label("set_id"), func.count().label("case_count"),
+        func.sum(case((EvaluationCase.should_refuse != 0, 1), else_=0)).label("refuse_count"),
+    ).group_by(EvaluationCase.set_id).subquery()
+    rows = db.query(EvaluationSet, counts.c.case_count, counts.c.refuse_count).outerjoin(
+        counts, EvaluationSet.id == counts.c.set_id,
+    ).order_by(EvaluationSet.created_at.desc()).all()
+    items = []
+    for item, case_count, refuse_count in rows:
+        items.append({
+            **EvaluationSetOut.model_validate(item).model_dump(),
+            "case_count": case_count or 0,
+            "refuse_count": refuse_count or 0,
+        })
+    return items
+
+
+@router.delete("/{set_id}", summary="删除评测集及其题目")
+def delete_set(
+    set_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(require_admin),
+):
+    if not db.get(EvaluationSet, set_id):
+        raise NotFoundError("evaluation_set", set_id)
+    db.query(EvaluationCase).filter(EvaluationCase.set_id == set_id).delete()
+    db.query(EvaluationSet).filter(EvaluationSet.id == set_id).delete()
+    db.commit()
+    return {"deleted": set_id}
+
+
+@router.delete("/cases/{case_id}", summary="删除评测用例")
+def delete_case(
+    case_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(require_admin),
+):
+    if not db.get(EvaluationCase, case_id):
+        raise NotFoundError("evaluation_case", case_id)
+    db.query(EvaluationCase).filter(EvaluationCase.id == case_id).delete()
+    db.commit()
+    return {"deleted": case_id}
 
 
 @router.post("", response_model=EvaluationSetOut, status_code=201, summary="新建评测集")
@@ -51,7 +93,7 @@ def create_set(
 def list_cases(
     set_id: str,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(current_scope),
+    scope: AccessScope = Depends(require_admin),
 ):
     if not db.get(EvaluationSet, set_id):
         raise NotFoundError("evaluation_set", set_id)
@@ -86,53 +128,71 @@ def add_case(
     db.add(case)
     db.commit()
     db.refresh(case)
-    return {"id": case.id, "set_id": set_id, "question": case.question}
+    return {
+        "id": case.id, "set_id": set_id, "question": case.question,
+        "expected_answer": case.expected_answer, "expected_docs": case.expected_docs,
+        "should_refuse": bool(case.should_refuse), "tags": case.tags,
+    }
 
 
-@router.post("/runs", response_model=EvaluationRunOut, status_code=201, summary="运行评测（真实计算）")
+@router.post("/runs", response_model=EvaluationRunOut, status_code=202, summary="提交后台评测")
 def run(
     payload: EvaluationRunRequest,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(require_admin),
 ):
     eval_set = db.get(EvaluationSet, payload.set_id)
     if not eval_set:
         raise NotFoundError("evaluation_set", payload.set_id)
-    # 权限范围跟随运行者，评测看到的知识库与线上检索一致
-    return run_evaluation(db, eval_set, payload.config_snapshot, access=scope)
+    run = enqueue_evaluation(db, eval_set, payload.config_snapshot.model_dump(exclude_none=True), scope.user_id)
+    response.headers["Location"] = request.url_for("get_run_status", run_id=run.id).path
+    return run
 
 
 @router.get("/runs", response_model=list[EvaluationRunOut], summary="评测运行列表")
 def list_runs(
     set_id: str | None = Query(None),
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(current_scope),
+    scope: AccessScope = Depends(require_admin),
 ):
-    query = db.query(EvaluationRun)
+    query = db.query(EvaluationRun).options(defer(EvaluationRun.details))
     if set_id:
         query = query.filter(EvaluationRun.set_id == set_id)
     runs = query.order_by(EvaluationRun.created_at.desc()).limit(50).all()
     return [EvaluationRunOut.model_validate(r) for r in runs]
 
 
+@router.get("/runs/{run_id}/status", response_model=EvaluationRunOut, summary="评测运行状态")
+def get_run_status(
+    run_id: str,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(require_admin),
+):
+    run = db.get(EvaluationRun, run_id, options=(defer(EvaluationRun.details),))
+    if run is None:
+        raise NotFoundError("evaluation_run", run_id)
+    return run
+
+
 @router.get("/runs/{run_id}", summary="评测运行明细")
 def get_run(
     run_id: str,
     db: Session = Depends(get_db),
-    scope: AccessScope = Depends(current_scope),
+    scope: AccessScope = Depends(require_admin),
 ):
     run = db.get(EvaluationRun, run_id)
     if not run:
         raise NotFoundError("evaluation_run", run_id)
+    summary = EvaluationRunOut.model_validate(run)
     return {
-        "id": run.id, "set_id": run.set_id, "status": run.status,
-        "config_snapshot": run.config_snapshot, "case_count": run.case_count,
-        "duration_ms": run.duration_ms,
+        **summary.model_dump(),
         "metrics": {
-            "recall_at_5": run.recall_at_5, "mrr": run.mrr, "hit_rate": run.hit_rate,
-            "faithfulness": run.groundedness, "answer_relevancy": run.answer_relevancy,
-            "context_precision": run.context_precision, "context_recall": run.context_recall,
-            "refusal_accuracy": run.refusal_accuracy,
+            "recall_at_5": summary.recall_at_5, "mrr": summary.mrr, "hit_rate": summary.hit_rate,
+            "faithfulness": summary.groundedness, "answer_relevancy": summary.answer_relevancy,
+            "context_precision": summary.context_precision, "context_recall": summary.context_recall,
+            "refusal_accuracy": summary.refusal_accuracy,
         },
         "details": run.details or [],
     }

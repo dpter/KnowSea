@@ -32,7 +32,8 @@ class Settings(BaseSettings):
     # MySQL:     mysql+pymysql://user:pass@host:3306/knowsea?charset=utf8mb4
     # PostgreSQL: postgresql+psycopg://user:pass@host:5432/knowsea
     # SQLite:    sqlite:///./data/knowsea.db
-    database_url: str = "mysql+pymysql://root:123456@localhost:3306/knowsea?charset=utf8mb4"
+    # 默认落到本地 SQLite：忘记配置环境变量时不该带着弱口令去连 MySQL
+    database_url: str = "sqlite:///./data/knowsea.db"
 
     # ---- 向量库（可重建索引，与业务库共存）----
     vector_store: Literal["keyword", "milvus", "qdrant"] = "keyword"
@@ -56,7 +57,7 @@ class Settings(BaseSettings):
     # ---- 上传文件 ----
     upload_dir: str = "data/uploads"
     max_upload_mb: int = 200
-    allowed_upload_exts: str = ".pdf,.md,.txt"
+    allowed_upload_exts: str = ".pdf,.md,.txt,.docx,.xlsx,.pptx"
     max_upload_files: int = 12
     max_upload_batch_mb: int = 400
     mineru_result_max_mb: int = 64
@@ -89,6 +90,9 @@ class Settings(BaseSettings):
     recall_depth_multiplier: int = 3
     # 默认只召回仍在有效期内的文档，避免失效制度继续参与召回
     retrieve_valid_only: bool = True
+    # 切片质量分门槛：低于该分的切片不参与召回。0 表示不过滤。
+    # 具体取值应当用评测中心对比 Recall/忠实度后再定，不要凭感觉设
+    retrieval_min_quality: float = 0.0
 
     # P1 切分 / 融合 / 重排参数
     chunk_max_chars: int = 800
@@ -184,6 +188,13 @@ class Settings(BaseSettings):
     context_enrichment_model: str = ""
     context_enrichment_max_tokens: int = 120
     context_enrichment_batch: int = 5
+    # 父子切片（虚拟父块）：命中小切片后，把同一章节内相邻切片的正文一并交给大模型
+    parent_context_enabled: bool = True
+    parent_context_max_chars: int = 2400
+    # 服务启动时把上次中断（排队中 / 执行中）的入库任务重新排队
+    resume_jobs_on_startup: bool = True
+    # 本地目录连接器允许同步的根目录（逗号分隔）；留空表示不限制
+    connector_allowed_roots: str = ""
 
     # ---- 鉴权与权限 ----
     # 关闭后所有接口匿名可访问，仅用于本地调试

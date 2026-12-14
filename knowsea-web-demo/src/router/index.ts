@@ -2,38 +2,49 @@ import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-rou
 import { flatRoutes, homePath } from '@/data/menu'
 import { auth } from '@/stores/auth'
 import AppLayout from '@/components/AppLayout.vue'
-import DemoPage from '@/views/DemoPage.vue'
-import ChatPage from '@/views/ChatPage.vue'
-import UploadPage from '@/views/UploadPage.vue'
-import RetrievalConfigPage from '@/views/RetrievalConfigPage.vue'
-import ModelManagePage from '@/views/ModelManagePage.vue'
-import ChunkManagePage from '@/views/ChunkManagePage.vue'
-import DocumentManagePage from '@/views/DocumentManagePage.vue'
-import PipelineMonitorPage from '@/views/PipelineMonitorPage.vue'
-import JobRetryPage from '@/views/JobRetryPage.vue'
-import Login from '@/views/Login.vue'
 
-const viewComponents: Record<string, any> = {
-  chat: ChatPage,
-  upload: UploadPage,
-  retrieval: RetrievalConfigPage,
-  modelLlm: ModelManagePage,
-  chunkManage: ChunkManagePage,
-  documentManage: DocumentManagePage,
-  pipelineMonitor: PipelineMonitorPage,
-  jobRetry: JobRetryPage,
+// 路由级代码分割：视图按需加载，避免所有页面打进入口 chunk 拖慢首屏
+const DemoPage = () => import('@/views/DemoPage.vue')
+
+const viewComponents: Record<string, () => Promise<any>> = {
+  chat: () => import('@/views/ChatPage.vue'),
+  upload: () => import('@/views/UploadPage.vue'),
+  retrieval: () => import('@/views/RetrievalConfigPage.vue'),
+  modelLlm: () => import('@/views/ModelManagePage.vue'),
+  chunkManage: () => import('@/views/ChunkManagePage.vue'),
+  documentManage: () => import('@/views/DocumentManagePage.vue'),
+  pipelineMonitor: () => import('@/views/PipelineMonitorPage.vue'),
+  jobRetry: () => import('@/views/JobRetryPage.vue'),
+  evalSets: () => import('@/views/EvaluationCenterPage.vue'),
+  evalRetrieval: () => import('@/views/EvaluationCenterPage.vue'),
+  evalGeneration: () => import('@/views/EvaluationCenterPage.vue'),
+  evalReports: () => import('@/views/EvaluationCenterPage.vue'),
+  fbQueue: () => import('@/views/FeedbackFlowPage.vue'),
+  fbCalibrate: () => import('@/views/FeedbackFlowPage.vue'),
+  fbBackflow: () => import('@/views/FeedbackFlowPage.vue'),
+  connectors: () => import('@/views/ConnectorPage.vue'),
+  sync: () => import('@/views/ConnectorPage.vue'),
+}
+
+/** 同一个页面组件按菜单项传不同的模式参数 */
+const viewProps: Record<string, Record<string, unknown>> = {
+  evalSets: { mode: 'sets' }, evalRetrieval: { mode: 'retrieval' },
+  evalGeneration: { mode: 'generation' }, evalReports: { mode: 'reports' },
+  fbQueue: { mode: 'queue' }, fbCalibrate: { mode: 'calibrate' }, fbBackflow: { mode: 'backflow' },
+  connectors: { mode: 'connectors' }, sync: { mode: 'sync' },
 }
 
 const children: RouteRecordRaw[] = flatRoutes.map(r => ({
   path: r.path,
   name: r.path,
   component: viewComponents[r.view || ''] || DemoPage,
+  props: viewProps[r.view || ''],
   meta: { title: r.title, groupTitle: r.groupTitle, subTitle: r.subTitle, letter: r.letter, flat: r },
 }))
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: homePath },
-  { path: '/login', name: 'login', component: Login },
+  { path: '/login', name: 'login', component: () => import('@/views/Login.vue') },
   {
     path: '/',
     component: AppLayout,

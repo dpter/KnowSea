@@ -55,12 +55,14 @@ class ResolvedModel:
 
 
 _cache: dict[str, tuple[float, "ResolvedModel | None"]] = {}
+_chain_cache: dict[str, tuple[float, list["ResolvedModel"]]] = {}
 _TTL = 30.0
 
 
 def invalidate() -> None:
     """配置变更后清空缓存，使切换立即生效。"""
     _cache.clear()
+    _chain_cache.clear()
 
 
 def _settings_model_for(scene: str) -> ResolvedModel:
@@ -164,7 +166,22 @@ def resolve(scene: str, use_cache: bool = True) -> ResolvedModel:
 
 
 def resolve_chain(scene: str) -> list[ResolvedModel]:
-    """返回该场景的调用链：主用在前，降级在后，用于失败重试。"""
+    """返回该场景的调用链：主用在前，降级在后，用于失败重试。
+
+    必须缓存：每次大模型调用都会走到这里，不缓存则每次都要新开库会话查路由表，
+    并对主用与降级两个 provider 各做一次 PBKDF2 密钥派生。一次问答要调
+    查询理解、生成、可能还有裁判，等于把这份开销乘上好几倍。
+    """
+    now = time.monotonic()
+    cached = _chain_cache.get(scene)
+    if cached and cached[0] > now:
+        return list(cached[1])
+    chain = _build_chain(scene)
+    _chain_cache[scene] = (now + _TTL, chain)
+    return list(chain)
+
+
+def _build_chain(scene: str) -> list[ResolvedModel]:
     chain: list[ResolvedModel] = []
     try:
         with SessionLocal() as db:

@@ -1,5 +1,5 @@
 """增量升级旧的演示库；保留所有历史文档和切片。"""
-from sqlalchemy import Engine, inspect
+from sqlalchemy import DateTime, Engine, inspect
 
 
 _ADDITIONS = {
@@ -7,6 +7,11 @@ _ADDITIONS = {
         "managed_hash": "VARCHAR(64)", "object_uri": "VARCHAR(512)",
         "active_revision": "VARCHAR(64)", "active_job_id": "VARCHAR(64)",
         "file_size": "BIGINT",
+        "origin_uri": "VARCHAR(512)", "connector_id": "VARCHAR(64)",
+    },
+    "feedbacks": {
+        "resolution": "VARCHAR(1000)", "backflow_target": "VARCHAR(32)",
+        "eval_case_id": "VARCHAR(64)", "handled_at": "DATETIME",
     },
     "ingest_jobs": {"stage_history": "JSON", "run_logs": "JSON",
                     "source_type": "VARCHAR(32) DEFAULT 'upload'"},
@@ -14,6 +19,7 @@ _ADDITIONS = {
         "ingest_revision": "VARCHAR(64)", "block_order": "INTEGER",
         "block_type": "VARCHAR(20)", "search_text": "TEXT",
         "retrieval_note": "TEXT", "image_refs": "JSON",
+        "edited_by": "VARCHAR(64)", "edited_at": "DATETIME", "quality_score": "FLOAT DEFAULT 0",
     },
     "chat_messages": {
         "trace": "JSON", "refuse_reason": "VARCHAR(64)",
@@ -23,6 +29,8 @@ _ADDITIONS = {
         "hit_rate": "FLOAT", "answer_relevancy": "FLOAT", "context_precision": "FLOAT",
         "context_recall": "FLOAT", "refusal_accuracy": "FLOAT",
         "case_count": "INTEGER", "duration_ms": "INTEGER", "details": "JSON",
+        "requested_by": "VARCHAR(64)", "completed_cases": "INTEGER",
+        "error_message": "VARCHAR(255)", "lease_expires_at": "DATETIME",
     },
 }
 
@@ -38,7 +46,8 @@ def upgrade_ingest_schema(engine: Engine) -> None:
             for name, column_type in fields.items():
                 if name not in existing:
                     # 名称和类型仅使用上述常量，不接受外部输入。
-                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}")
+                    ddl_type = DateTime().compile(dialect=connection.dialect) if column_type == "DATETIME" else column_type
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
         schema = inspect(connection)
         unique_keys = schema.get_unique_constraints("documents") + schema.get_indexes("documents")
         if not any(

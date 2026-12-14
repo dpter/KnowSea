@@ -14,6 +14,7 @@ class SearchRequest(BaseModel):
     filters: dict[str, Any] = Field(default_factory=dict, description="元数据过滤条件")
     recall_depth: int | None = Field(default=None, ge=1, le=200, description="召回深度覆盖；不传用全局配置")
     rerank_enabled: bool | None = Field(default=None, description="是否重排覆盖；不传用全局配置")
+    expand_context: bool | None = Field(default=None, description="是否补充同章节相邻切片作为上下文；不传用全局配置")
 
 
 class RetrievedChunk(BaseModel):
@@ -30,6 +31,8 @@ class RetrievedChunk(BaseModel):
     rerank_score: float | None = Field(default=None, description="重排模型打分；未启用重排时为空")
     retrieval_note: str | None = Field(default=None, description="机器生成的检索辅助说明（如图文摘要）")
     images: list[str] = Field(default_factory=list, description="本切片关联图片的访问地址")
+    section_context: str | None = Field(
+        default=None, description="同一章节内与命中切片相邻的正文（虚拟父块），不含命中切片自身")
 
 
 class RouteStat(BaseModel):

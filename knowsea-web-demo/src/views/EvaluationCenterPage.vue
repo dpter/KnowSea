@@ -1,0 +1,382 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import EChart from '@/components/EChart.vue'
+import { evaluationApi, knowledgeApi } from '@/api'
+import { evaluationStatusText, isPendingEvaluation, useEvaluationRuns } from '@/composables/useEvaluationRuns'
+import { auth } from '@/stores/auth'
+import type { EvalCase, EvalCaseDetail, EvalRunDetail, EvalRunItem, EvalSetDetail, KnowledgeBase } from '@/api/types'
+
+const props = defineProps<{ mode: 'sets' | 'retrieval' | 'generation' | 'reports' }>()
+
+const TITLES: Record<string, [string, string]> = {
+  sets: ['评测集', '维护黄金测试集：问题、期望答案和期望命中的文档。应拒答题用来检验系统会不会乱答。'],
+  retrieval: ['检索评测', '跑一遍真实检索，看正确资料有没有被召回、排在第几位。'],
+  generation: ['生成评测', '跑一遍真实问答，由评测裁判给答案打分：是否忠于资料、是否切题。'],
+  reports: ['评测报告', '历次评测的指标对比。每次改动切分、检索配置或模型后都应重跑一次，确认没有退化。'],
+}
+
+const loading = ref(false)
+const running = ref(false)
+const sets = ref<EvalSetDetail[]>([])
+const kbs = ref<KnowledgeBase[]>([])
+const { runs, refresh: loadRuns, track, pollingError } = useEvaluationRuns()
+const isAdmin = auth.isAdmin
+const cases = ref<EvalCase[]>([])
+const selectedSet = ref('')
+const depth = ref<'fast' | 'standard' | 'deep'>('standard')
+const detail = ref<EvalRunDetail | null>(null)
+const detailVisible = ref(false)
+
+const caseDialog = reactive({ visible: false, question: '', expected_answer: '', expected_docs: '', should_refuse: false })
+const setDialog = reactive({ visible: false, name: '', kb_ids: [] as string[] })
+
+const kbName = (id: string) => kbs.value.find(k => k.id === id)?.name || id
+const pct = (v: number | null | undefined) => v === null || v === undefined ? '—' : (Number(v) * 100).toFixed(1) + '%'
+const setOf = (id: string) => sets.value.find(s => s.id === id)
+const current = computed(() => setOf(selectedSet.value))
+const currentRuns = computed(() => runs.value.filter(r => r.set_id === selectedSet.value))
+const latestRun = computed(() => currentRuns.value[0])
+const latest = computed(() => currentRuns.value.find(r => r.status === 'completed') || null)
+const hasPendingRun = computed(() => currentRuns.value.some(isPendingEvaluation))
+const latestDetails = computed(() => detail.value && detail.value.id === latest.value?.id ? detail.value.details : [])
+
+const trend = computed<any>(() => {
+  const history = runs.value.filter(r => r.status === 'completed').slice(0, 20).reverse()
+  const labels = history.map((r, i) => `${setOf(r.set_id)?.name || r.set_id} #${i + 1}`)
+  return {
+    tooltip: { trigger: 'axis' }, legend: { data: ['Recall@5', '答案忠实度'], bottom: 0 },
+    grid: { left: 48, right: 16, top: 24, bottom: 48 },
+    xAxis: { type: 'category', data: labels },
+    yAxis: { type: 'value', max: 1, axisLabel: { formatter: (v: number) => `${Math.round(v * 100)}%` } },
+    series: [
+      { name: 'Recall@5', type: 'line', smooth: true, data: history.map(r => r.recall_at_5) },
+      { name: '答案忠实度', type: 'line', smooth: true, data: history.map(r => r.groundedness) },
+    ],
+  }
+})
+
+async function load() {
+  if (!isAdmin.value) return
+  loading.value = true
+  try {
+    const [s, k] = await Promise.all([evaluationApi.listSets(), knowledgeApi.listKb({ size: 100 }), loadRuns()])
+    sets.value = s
+    kbs.value = k.items
+    if (!setOf(selectedSet.value)) selectedSet.value = s[0]?.id || ''
+  } catch (e: any) {
+    ElMessage.error(`加载评测数据失败：${e?.message || '未知错误'}`)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadCases() {
+  if (!selectedSet.value) { cases.value = []; return }
+  try { cases.value = await evaluationApi.listCases(selectedSet.value) } catch (e: any) {
+    ElMessage.error(`加载评测题目失败：${e?.message || '未知错误'}`)
+  }
+}
+
+watch(selectedSet, loadCases)
+
+// 检索 / 生成页的逐条结果来自最近一次评测的明细，选中评测集或评测完成后自动加载
+watch(() => latest.value?.id, async (runId, _previous, onCleanup) => {
+  detail.value = null
+  if (!runId || props.mode === 'sets' || props.mode === 'reports') return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const next = await evaluationApi.getRun(runId)
+    if (!stale) detail.value = next
+  } catch { /* 明细加载失败时不显示其他运行的结果 */ }
+})
+
+async function runEval() {
+  if (!current.value) return
+  if (!current.value.case_count) { ElMessage.warning('该评测集还没有题目，请先添加'); return }
+  running.value = true
+  try {
+    const run = await evaluationApi.run(current.value.id, { depth: depth.value })
+    track(run)
+    ElMessage.success('评测已排队，可以离开此页')
+  } catch (e: any) {
+    ElMessage.error(`提交评测失败：${e?.message || '未知错误'}`)
+  } finally {
+    running.value = false
+  }
+}
+
+async function openDetail(run: EvalRunItem) {
+  try {
+    detail.value = await evaluationApi.getRun(run.id)
+    detailVisible.value = true
+  } catch (e: any) {
+    ElMessage.error(`加载评测明细失败：${e?.message || '未知错误'}`)
+  }
+}
+
+function openCaseDialog() {
+  Object.assign(caseDialog, { visible: true, question: '', expected_answer: '', expected_docs: '', should_refuse: false })
+}
+
+async function saveCase() {
+  if (!current.value) return
+  try {
+    await evaluationApi.addCase(current.value.id, {
+      question: caseDialog.question.trim(),
+      expected_answer: caseDialog.expected_answer.trim() || null,
+      expected_docs: caseDialog.expected_docs.split(/[,，\n]/).map(s => s.trim()).filter(Boolean),
+      should_refuse: caseDialog.should_refuse,
+    })
+    caseDialog.visible = false
+    ElMessage.success('已添加评测题目')
+    await Promise.all([load(), loadCases()])
+  } catch (e: any) {
+    ElMessage.error(`添加失败：${e?.message || '未知错误'}`)
+  }
+}
+
+async function removeCase(row: EvalCase) {
+  try {
+    await ElMessageBox.confirm(`删除这道题目？`, '删除评测题目', { type: 'warning' })
+  } catch { return }
+  try {
+    await evaluationApi.deleteCase(row.id)
+    await Promise.all([load(), loadCases()])
+  } catch (e: any) {
+    ElMessage.error(`删除失败：${e?.message || '未知错误'}`)
+  }
+}
+
+async function saveSet() {
+  if (!setDialog.name.trim()) return
+  try {
+    const created = await evaluationApi.createSet({ name: setDialog.name.trim(), kb_ids: setDialog.kb_ids })
+    setDialog.visible = false
+    await load()
+    selectedSet.value = created.id
+  } catch (e: any) {
+    ElMessage.error(`新建失败：${e?.message || '未知错误'}`)
+  }
+}
+
+async function removeSet(row: EvalSetDetail) {
+  try {
+    await ElMessageBox.confirm(`删除评测集「${row.name}」及其 ${row.case_count} 道题目？历次评测记录会保留。`, '删除评测集', { type: 'warning' })
+  } catch { return }
+  try {
+    await evaluationApi.deleteSet(row.id)
+    await load()
+  } catch (e: any) {
+    ElMessage.error(`删除失败：${e?.message || '未知错误'}`)
+  }
+}
+
+const retrievalResult = (c: EvalCaseDetail) => {
+  if (!c.expected_docs.length) return { text: '无期望来源', type: 'info' as const }
+  if (c.rank === 1) return { text: '命中', type: 'success' as const }
+  if (c.rank) return { text: `排序第 ${c.rank}`, type: 'warning' as const }
+  return { text: '未召回', type: 'danger' as const }
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div v-if="!isAdmin" class="page"><el-alert title="评测数据仅管理员可查看" type="info" :closable="false" /></div>
+  <div v-else class="page" v-loading="loading">
+    <div class="page-heading">
+      <div><h1>{{ TITLES[props.mode][0] }}</h1><p>{{ TITLES[props.mode][1] }}</p></div>
+      <div class="header-actions">
+        <el-select v-model="selectedSet" placeholder="选择评测集" style="width: 240px">
+          <el-option v-for="s in sets" :key="s.id" :label="`${s.name}（${s.case_count} 题）`" :value="s.id" />
+        </el-select>
+        <template v-if="props.mode !== 'reports'">
+          <el-select v-model="depth" style="width: 110px">
+            <el-option label="快速档" value="fast" /><el-option label="标准档" value="standard" /><el-option label="深度档" value="deep" />
+          </el-select>
+          <el-button type="primary" :loading="running" :disabled="!current || hasPendingRun" @click="runEval">运行评测</el-button>
+        </template>
+      </div>
+    </div>
+
+    <el-alert v-if="pollingError" title="暂时无法查询进度，后台任务不受影响" type="warning" :closable="false" />
+    <el-alert v-if="latestRun && latestRun.status !== 'completed' && props.mode !== 'reports'"
+      :title="evaluationStatusText(latestRun)" :description="latestRun.error_message || undefined"
+      :type="latestRun.status === 'failed' ? 'error' : 'info'" :closable="false" />
+
+    <template v-if="props.mode === 'sets'">
+      <el-card class="section-card" shadow="never">
+        <template #header>
+          <div class="section-header"><span class="section-title">评测集</span>
+            <el-button type="primary" size="small" @click="setDialog.visible = true">新建评测集</el-button></div>
+        </template>
+        <el-table :data="sets" size="small" border highlight-current-row @current-change="(r: any) => r && (selectedSet = r.id)">
+          <el-table-column label="名称" min-width="180"><template #default="{ row }"><a class="link">{{ row.name }}</a></template></el-table-column>
+          <el-table-column label="覆盖知识库" min-width="160">
+            <template #default="{ row }">{{ row.kb_ids.map(kbName).join('、') || '全部可见知识库' }}</template>
+          </el-table-column>
+          <el-table-column label="题目数" width="80"><template #default="{ row }">{{ row.case_count }}</template></el-table-column>
+          <el-table-column label="应拒答" width="80"><template #default="{ row }">{{ row.refuse_count }}</template></el-table-column>
+          <el-table-column label="维护人" width="100"><template #default="{ row }">{{ row.owner || '—' }}</template></el-table-column>
+          <el-table-column label="操作" width="80">
+            <template #default="{ row }"><el-button link type="danger" size="small" @click.stop="removeSet(row)">删除</el-button></template>
+          </el-table-column>
+        </el-table>
+      </el-card>
+
+      <el-card class="section-card" shadow="never">
+        <template #header>
+          <div class="section-header">
+            <span class="section-title">评测题目<span v-if="current" class="section-desc">{{ current.name }}</span></span>
+            <el-button type="primary" size="small" :disabled="!current" @click="openCaseDialog">新增题目</el-button>
+          </div>
+        </template>
+        <el-table :data="cases" size="small" border>
+          <el-table-column label="问题" min-width="240" />
+          <el-table-column label="期望答案" min-width="220" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.expected_answer || '—' }}</template>
+          </el-table-column>
+          <el-table-column label="期望命中文档" min-width="160" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.expected_docs.join('、') || '—' }}</template>
+          </el-table-column>
+          <el-table-column label="应拒答" width="80">
+            <template #default="{ row }"><el-tag size="small" :type="row.should_refuse ? 'danger' : 'info'">{{ row.should_refuse ? '是' : '否' }}</el-tag></template>
+          </el-table-column>
+          <el-table-column label="操作" width="80">
+            <template #default="{ row }"><el-button link type="danger" size="small" @click="removeCase(row)">删除</el-button></template>
+          </el-table-column>
+        </el-table>
+      </el-card>
+
+      <el-dialog v-model="caseDialog.visible" title="新增评测题目" width="560px">
+        <el-form label-width="96px" label-position="left">
+          <el-form-item label="问题"><el-input v-model="caseDialog.question" type="textarea" :rows="2" /></el-form-item>
+          <el-form-item label="期望答案"><el-input v-model="caseDialog.expected_answer" type="textarea" :rows="2" placeholder="可留空" /></el-form-item>
+          <el-form-item label="期望命中文档"><el-input v-model="caseDialog.expected_docs" placeholder="文档标题或文档 ID，多个用逗号分隔" /></el-form-item>
+          <el-form-item label="应拒答"><el-switch v-model="caseDialog.should_refuse" /><span class="hint">库里没有依据，正确做法是拒答</span></el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="caseDialog.visible = false">取消</el-button>
+          <el-button type="primary" :disabled="!caseDialog.question.trim()" @click="saveCase">保存</el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog v-model="setDialog.visible" title="新建评测集" width="480px">
+        <el-form label-width="96px" label-position="left">
+          <el-form-item label="名称"><el-input v-model="setDialog.name" /></el-form-item>
+          <el-form-item label="覆盖知识库">
+            <el-select v-model="setDialog.kb_ids" multiple style="width: 100%"><el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" /></el-select>
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="setDialog.visible = false">取消</el-button>
+          <el-button type="primary" :disabled="!setDialog.name.trim()" @click="saveSet">保存</el-button>
+        </template>
+      </el-dialog>
+    </template>
+
+    <template v-else-if="props.mode === 'retrieval'">
+      <div class="stat-grid" v-if="latest">
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">Recall@5</div><div class="stat-value">{{ pct(latest.recall_at_5) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">MRR（正确来源平均排位）</div><div class="stat-value">{{ pct(latest.mrr) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">命中率</div><div class="stat-value">{{ pct(latest.hit_rate) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">上下文精确率</div><div class="stat-value">{{ pct(latest.context_precision) }}</div></div></div>
+      </div>
+      <el-alert v-else-if="!loading" class="section-alert" type="info" :closable="false" title="该评测集还没有评测记录，点击右上角「运行评测」开始" />
+      <el-card class="section-card" shadow="never">
+        <template #header>
+          <div class="section-header"><span class="section-title">逐条结果</span>
+            <el-button v-if="latest" size="small" @click="openDetail(latest)">查看完整明细</el-button></div>
+        </template>
+        <el-table :data="latestDetails" size="small" border v-loading="running">
+          <el-table-column label="问题" min-width="220" />
+          <el-table-column label="期望来源数" width="100"><template #default="{ row }">{{ row.expected_docs.length || '—' }}</template></el-table-column>
+          <el-table-column label="实际 Top-1" min-width="160" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.hits?.[0]?.document_title || '—' }}</template>
+          </el-table-column>
+          <el-table-column label="判定" width="110">
+            <template #default="{ row }"><el-tag size="small" :type="retrievalResult(row).type">{{ retrievalResult(row).text }}</el-tag></template>
+          </el-table-column>
+        </el-table>
+      </el-card>
+    </template>
+
+    <template v-else-if="props.mode === 'generation'">
+      <div class="stat-grid" v-if="latest">
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">答案忠实度</div><div class="stat-value">{{ pct(latest.groundedness) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">答案相关性</div><div class="stat-value">{{ pct(latest.answer_relevancy) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">上下文召回</div><div class="stat-value">{{ pct(latest.context_recall) }}</div></div></div>
+        <div class="stat-item"><div class="stat-body"><div class="stat-label">拒答准确率</div><div class="stat-value">{{ pct(latest.refusal_accuracy) }}</div></div></div>
+      </div>
+      <el-alert v-else-if="!loading" class="section-alert" type="info" :closable="false" title="该评测集还没有评测记录，点击右上角「运行评测」开始" />
+      <el-card class="section-card" shadow="never">
+        <template #header><span class="section-title">逐条评分<span class="section-desc">评分为空表示评测裁判不可用</span></span></template>
+        <el-table :data="latestDetails" size="small" border v-loading="running">
+          <el-table-column label="问题" min-width="200" show-overflow-tooltip />
+          <el-table-column label="忠实度" width="90"><template #default="{ row }">{{ pct(row.scores?.faithfulness as number) }}</template></el-table-column>
+          <el-table-column label="相关性" width="90"><template #default="{ row }">{{ pct(row.scores?.answer_relevancy as number) }}</template></el-table-column>
+          <el-table-column label="拒答" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.refused === row.should_refuse ? 'success' : 'danger'">{{ row.refused ? '拒答' : '作答' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="裁判评语" min-width="220" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.scores?.reason || '—' }}</template>
+          </el-table-column>
+        </el-table>
+      </el-card>
+    </template>
+
+    <template v-else>
+      <el-card class="section-card" shadow="never">
+        <template #header><span class="section-title">指标趋势<span class="section-desc">按时间先后，最近 20 次评测</span></span></template>
+        <EChart :option="trend" height="300px" />
+      </el-card>
+      <el-card class="section-card" shadow="never">
+        <template #header><span class="section-title">历次评测</span></template>
+        <el-table :data="runs" size="small" border>
+          <el-table-column label="状态" min-width="145">
+            <template #default="{ row }"><span :title="row.error_message || ''">{{ evaluationStatusText(row) }}</span></template>
+          </el-table-column>
+          <el-table-column label="评测集" min-width="160"><template #default="{ row }">{{ setOf(row.set_id)?.name || row.set_id }}</template></el-table-column>
+          <el-table-column label="检索档位" width="100">
+            <template #default="{ row }">{{ { fast: '快速', standard: '标准', deep: '深度' }[row.config_snapshot?.effective?.depth as string] || '—' }}</template>
+          </el-table-column>
+          <el-table-column label="题目数" width="80"><template #default="{ row }">{{ row.case_count ?? '—' }}</template></el-table-column>
+          <el-table-column label="Recall@5" width="100"><template #default="{ row }">{{ pct(row.recall_at_5) }}</template></el-table-column>
+          <el-table-column label="MRR" width="90"><template #default="{ row }">{{ pct(row.mrr) }}</template></el-table-column>
+          <el-table-column label="忠实度" width="90"><template #default="{ row }">{{ pct(row.groundedness) }}</template></el-table-column>
+          <el-table-column label="拒答准确率" width="100"><template #default="{ row }">{{ pct(row.refusal_accuracy) }}</template></el-table-column>
+          <el-table-column label="耗时" width="90"><template #default="{ row }">{{ row.duration_ms != null ? `${(row.duration_ms / 1000).toFixed(1)}s` : '—' }}</template></el-table-column>
+          <el-table-column label="时间" width="150"><template #default="{ row }">{{ new Date(row.created_at).toLocaleString('zh-CN', { hour12: false }) }}</template></el-table-column>
+          <el-table-column label="操作" width="90">
+            <template #default="{ row }"><el-button v-if="row.status === 'completed'" link type="primary" size="small" @click="openDetail(row)">明细</el-button></template>
+          </el-table-column>
+        </el-table>
+      </el-card>
+    </template>
+
+    <el-dialog v-model="detailVisible" title="评测明细" width="820px">
+      <div v-if="detail" class="metrics">
+        <span v-for="(v, k) in detail.metrics" :key="k" class="metric">{{ k }}：{{ pct(v) }}</span>
+      </div>
+      <el-table :data="detail?.details || []" size="small" border max-height="440">
+        <el-table-column label="问题" min-width="200" />
+        <el-table-column label="系统答案" min-width="240" show-overflow-tooltip>
+          <template #default="{ row }"><span :class="{ refused: row.refused }">{{ row.answer }}</span></template>
+        </el-table-column>
+        <el-table-column label="判定" width="110"><template #default="{ row }"><el-tag size="small" :type="retrievalResult(row).type">{{ retrievalResult(row).text }}</el-tag></template></el-table-column>
+        <el-table-column label="评语" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ row.scores?.reason || '—' }}</template></el-table-column>
+      </el-table>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.link { color: var(--el-color-primary); cursor: pointer; }
+.hint { margin-left: 10px; font-size: 12px; color: var(--el-text-color-secondary); }
+.metrics { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 12px; font-size: 12px; color: var(--el-text-color-secondary); }
+.refused { color: var(--el-text-color-secondary); font-style: italic; }
+</style>

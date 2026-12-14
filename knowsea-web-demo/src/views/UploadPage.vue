@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { iconMap } from '@/data/menu'
 import { col } from '@/data/pages/shared'
 import { documentApi, knowledgeApi } from '@/api'
+import { imgUrl } from '@/api/urls'
 import type { Chunk, DocumentItem, IngestJob, KnowledgeBase, UploadCapabilities } from '@/api/types'
 
 interface QueueItem {
@@ -20,12 +21,6 @@ interface QueueItem {
 const kbOptions = ref<KnowledgeBase[]>([])
 const kb = ref('')
 
-/** <img> 无法带请求头，图片接口支持用查询参数传令牌 */
-function imgUrl(path: string) {
-  const token = localStorage.getItem('knowsea_token') || ''
-  if (!token || !path.startsWith('/')) return path
-  return `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
-}
 const tags = ref<string[]>(['设备', '操作规范'])
 const scope = ref('生产部可见')
 const queue = ref<QueueItem[]>([])

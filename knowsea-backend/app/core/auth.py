@@ -65,18 +65,18 @@ class AccessScope:
 # ---------- 令牌 ----------
 
 def _secret() -> bytes:
-    secret = settings.auth_token_secret
-    if not secret:
-        # 未配置密钥时按进程随机生成：服务重启后旧令牌失效，比用固定默认值安全
-        global _ephemeral_secret
-        if not _ephemeral_secret:
-            _ephemeral_secret = secrets.token_bytes(32)
-            logger.warning("未配置 AUTH_TOKEN_SECRET，已生成进程级临时密钥；重启后需要重新登录")
-        return _ephemeral_secret
-    return secret.encode("utf-8")
+    return settings.auth_token_secret.encode("utf-8") or _ephemeral_secret
 
 
-_ephemeral_secret = b""
+# 未配置固定密钥时按进程随机生成：服务重启后旧令牌失效，比用固定默认值安全。
+# 必须在导入时生成一次；惰性生成会让并发的首批请求各自生成一把密钥、互相验签失败。
+_ephemeral_secret = secrets.token_bytes(32)
+
+if not settings.auth_token_secret:
+    logger.warning(
+        "未配置 AUTH_TOKEN_SECRET，已生成进程级临时密钥；"
+        "重启后需要重新登录，且加密入库的模型密钥重启后无法解密"
+    )
 
 
 def token_secret() -> bytes:
@@ -171,12 +171,15 @@ def scope_for_user(user: Any) -> AccessScope:
     )
 
 
-def extract_token(request: Any) -> str:
+def extract_token(request: Any, *, allow_query_param: bool = False) -> str:
     header = request.headers.get("Authorization") or ""
     if header.lower().startswith("bearer "):
         return header[7:].strip()
     api_key = (request.headers.get("X-API-Key") or "").strip()
     if api_key:
         return api_key
-    # <img src> 无法带请求头，图片接口允许用查询参数传令牌
-    return (request.query_params.get("token") or "").strip()
+    # <img src> 无法带请求头，只有图片接口允许用查询参数传令牌。
+    # 全站放开会让令牌落进访问日志、代理日志和浏览器历史。
+    if allow_query_param:
+        return (request.query_params.get("token") or "").strip()
+    return ""

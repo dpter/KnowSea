@@ -3,11 +3,11 @@
 上传接口为每个受管原件创建 `Document` 和 `IngestJob`。入库图在 `app/import_process/main_graph.py`：
 
 ```text
-校验原件 → PDF / 本地文本解析 → （可选）图片增强 → 结构化切片
-         → 向量化（关键词模式跳过）→ 建索引 → 发布
+校验原件 → PDF（MinerU）/ Office（本地）/ 文本（本地）解析 → （可选）图片增强 → 结构化切片
+        → 向量化（关键词模式跳过）→ 建索引 → 发布
 ```
 
-- `PARSER_BACKEND=mineru` 时可处理 PDF。`.md` / `.txt` 始终按 UTF-8 本地解析。MinerU 优先读取结构化块以保留页码，只有 Markdown 时不填页码。官方 `https://mineru.net/api/v4` 默认允许从 `cdn-mineru.openxlab.org.cn` 下载结果 ZIP（不向该域名上传原件）。如显式配置 `MINERU_BLOB_HOSTS`，则以配置的存储主机列表为准。
+- `PARSER_BACKEND=mineru` 时可处理 PDF。`.md` / `.txt` 始终按 UTF-8 本地解析，`.docx` / `.xlsx` / `.pptx` 同样在本地解析（见下文「Office 文档」）。MinerU 优先读取结构化块以保留页码，只有 Markdown 时不填页码。官方 `https://mineru.net/api/v4` 默认允许从 `cdn-mineru.openxlab.org.cn` 下载结果 ZIP（不向该域名上传原件）。如显式配置 `MINERU_BLOB_HOSTS`，则以配置的存储主机列表为准。
 - `VECTOR_STORE=keyword` 不依赖模型，可用于本地冒烟；`VECTOR_STORE=milvus` 需要可用的 BGE-M3 和 Milvus。只有索引确认写入数等于切片数，任务才会成功。稀疏召回不在本轮修改范围内。
 - `INGEST_IMAGE_ENRICHMENT` 默认关闭。启用前确认 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`VL_MODEL` 和数据外发策略；开启后仅处理 MinerU 结果内受限的 PNG/JPEG，摘要只进检索文本，不改引用原文。
 - 配置 MinIO 后，原件异步备份，对象名用服务生成的文档 ID；本地文件丢失时可恢复并校验哈希。备份失败不会阻止正常使用本地原件。
@@ -176,6 +176,107 @@ python -m unittest discover -s tests -v
 当前 embedding 仍固定使用内置 BGE-M3（本地稠密+稀疏），不可在页面切换。
 撤销后代码回到提交 475514e 的状态。若以后重启该项目，不要假设存在 `/models/embedding` 接口。
 
+## Office 文档
+
+`.docx` / `.xlsx` / `.pptx` 由 `app/integrations/parsers/office.py` 在本地解析，不调用 MinerU：
+
+- **Word**：按正文顺序取段落和表格，标题样式（Heading 1-6 / 标题 N）构成章节路径；表格转为 Markdown 表格。
+- **Excel**：每个工作表一个表格块，首个非空行作为表头，章节路径为工作表名；单个工作表最多读取 5000 行。
+- **PPT**：每页一个文本块（标题在前），页码为幻灯片序号；页内表格单独成块。
+- 页眉页脚、批注、演讲者备注不进入检索内容；文件损坏时报 `INVALID_OFFICE_FILE`，属于需人工介入的错误。
+- `.doc` / `.xls` / `.ppt` 旧版二进制格式不支持，需要先另存为新格式。上传页展示的格式以后端实际支持的为准。
+
+## 本地目录连接器
+
+接口在 `app/api/connectors.py`，写操作仅限管理员：
+
+- `GET/POST /connectors`、`PATCH/DELETE /connectors/{id}`、`POST /connectors/{id}/sync`（立即同步）。
+- `GET /connectors/sync-runs` 为最近的同步记录，`GET /connectors/sync-stats` 为当日统计。
+
+同步逻辑在 `app/services/connectors.py`：
+
+1. 扫描目录（可选包含子目录）下上传页支持的格式，跳过 Office 临时文件和隐藏文件；
+2. 按文件哈希判断：同一路径内容未变则跳过；内容变化则把旧文档置为停用（停止召回，原件与切片保留），
+   新内容作为新文档入库；库内已有相同内容则计为重复；
+3. 文件复制进受管上传目录，文档 `source_type = "connector"`，`origin_uri` 记录源端路径，`connector_id` 记录来源连接器；
+4. 入队后逐个执行入库任务，任务中心里来源显示为"业务系统"。
+
+限制：
+
+- 目前只有手动触发同步，没有定时同步；目录里删除的文件不会自动下线，需要时在文档管理里手动停用。
+- 来源目录是**服务器上**的路径，不是浏览器所在电脑的路径。可用 `CONNECTOR_ALLOWED_ROOTS`（逗号分隔）限制允许同步的根目录，留空不限制。
+- 同一连接器同时只运行一次同步；服务重启会把中断的同步记录标记为失败，可重新执行。
+
+## 反馈闭环
+
+反馈的提交与列表在 `app/api/chat.py`，处理接口在 `app/api/feedback.py`（写操作仅限管理员）：
+
+- `GET /chat/feedback?status=pending,processing&issue_type=&priority=&kb_id=`：按条件筛选反馈。
+- `GET /chat/feedback/stats`：待处理、处理中、近 7 天已回流、高优先级数量，以及按判定类型和回流通道的分布。
+- `PATCH /chat/feedback/{id}`，请求体字段均可选：
+  - `status`：`processing`（认领）/ `backflowed` / `ignored`；`issue_type`、`priority`、`resolution` 记录判定和处理说明。
+  - `backflow: "evalset"`：转为评测题目，需传 `set_id`；`expected_answer` 不传时，纠错类反馈沿用用户提交的纠正内容；
+    `expected_docs` 不传时取答案引用到的文档。生成的用例 ID 记在 `eval_case_id`。
+  - `backflow: "document"`：让答案引用到的文档（默认前 3 个）重新入库，返回 `started_jobs`；文档正在处理时跳过。
+
+回流后不会自动跑评测，需要到评测中心手动运行一次确认效果。
+
+## 评测中心
+
+`GET /evaluation-sets` 额外返回 `case_count` 与 `refuse_count`；新增 `DELETE /evaluation-sets/{set_id}`
+（连同题目一起删除，历次评测记录保留）和 `DELETE /evaluation-sets/cases/{case_id}`。
+评测明细 `details` 的每条记录新增 `hits`（实际召回的前几条及文档名）和 `rank`（正确来源的最好排名），
+用来区分"没有召回"和"召回但排序靠后"。
+
+## 切片质量分
+
+入库切分时由 `app/services/chunk_quality.py` 按规则打分（不调模型），写入 `Chunk.quality_score`：
+
+| 规则 | 扣分 |
+|---|---|
+| 正文少于 40 字（标题、页眉残留、半句话） | −0.45 |
+| 正文少于 120 字 | −0.20 |
+| 以"此外 / 但是 / 该 / 它"等承接词或标点开头 | −0.25 |
+| 没有章节路径 | −0.15 |
+| 句子没有以句号等结束标点收尾 | −0.10 |
+| 正文超过 3000 字 | −0.10 |
+| 有机器生成的检索辅助说明 | +0.05 |
+
+分数只表示"这一片脱离全文后能否独立读懂"，不代表内容对错。低于 0.5 计入切片统计的"低质量"。
+服务启动时会给质量分为 0 的历史切片补算一次（`startup_maintenance`）；人工编辑后重算。
+
+## 父子切片（虚拟父块）
+
+检索与重排只针对小切片，保证命中准确；确定最终结果后，`RetrievalService` 再为每条命中切片
+取同一文档、同一章节路径下相邻的已发布切片，拼成 `section_context` 一并交给大模型。
+
+- 父块不单独存储、不改表结构，存量文档立即生效。
+- 相邻切片按距离就近取，先从命中切片的后文取，再交替向前，直到用完 `PARENT_CONTEXT_MAX_CHARS`（默认 2400 字）。
+- 未发布（暂存）的切片不会进入父块；引用仍指向命中的小切片，页码和章节保持精确。
+- 检索接口可用 `expand_context=false` 关闭；全局开关 `PARENT_CONTEXT_ENABLED`。
+- 父块内容同样经过注入检测，命中特征的父块不会进入上下文。
+
+## 切片人工编辑
+
+`PATCH /api/v1/documents/chunks/{chunk_id}`，请求体 `{"content": "新正文"}`：
+
+- 只能编辑已发布、且文档没有正在进行的入库任务的切片，否则返回 409。
+- 权限与读取该文档一致：越权知识库或密级返回 403。
+- 保存后重算质量分，并只对这一片重新向量化（`app/services/chunk_edit.py`），无需整篇重新入库。
+- 向量更新失败时正文仍会保存，但该切片 `vector_status` 变为 `failed`，不再参与检索；重新保存一次即可恢复。
+- `edited_by` / `edited_at` 记录最近一次修改；文档重新入库（重试 / 重新上传）时切片会重建，人工修改被覆盖。
+
+## 任务断点续跑
+
+入库任务在进程内执行，服务重启会中断。启动时 `startup_maintenance`（`app/services/job_resume.py`）会：
+
+1. 找出状态为"排队中 / 执行中"、且仍持有文档（`documents.active_job_id`）的任务；
+2. 对"执行中"的任务，删除中断那次的未发布切片，并清理对应的向量；
+3. 把任务重置为"排队中"，写入一条"服务重启"的执行日志，然后在后台线程里从入口重新执行。
+
+任务真正运行前仍由 `process_document` 抢占状态，多实例同时启动也只会执行一次。
+`RESUME_JOBS_ON_STARTUP=false` 可关闭。任务总是从入口重跑，不是从中断的阶段接着跑。
+
 ## 切片管理接口
 
 - `GET /api/v1/documents/chunks`：全局切片列表，支持 keyword / kb_id / document_id / vector_status 过滤与分页。
@@ -232,3 +333,14 @@ python -m unittest discover -s tests -v
 - 重试沿用 `POST /jobs/{job_id}/retry`，复用同一任务 ID 与幂等键，不产生重复版本。
 
 前端失败重试页：统计卡、错误码归类、失败列表、单任务重试与详情日志。
+
+### 后台评测接口
+
+评测集、题目、结果及运行接口仅管理员可访问。`POST /api/v1/evaluation-sets/runs`
+校验评测集和档位配置后立即返回 `202`、运行 ID 与 `queued` 状态；客户端可通过
+`GET /api/v1/evaluation-sets/runs/{id}/status` 查询状态和 `completed_cases / case_count`，
+完成后再请求 `GET /api/v1/evaluation-sets/runs/{id}` 读取逐题明细。
+
+每个 API 进程串行消费评测队列。评测集和题目在任务开始时读取；评测过程中无需保持 HTTP 连接。
+重启后未领取的任务继续排队；正在执行的任务在正常停止后或进程被强制终止且租约到期后标记为 `failed`，
+保留最后记录的进度，不自动重跑。`queued`、`running` 和 `failed` 的运行不返回评测分数。

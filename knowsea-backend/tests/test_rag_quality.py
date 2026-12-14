@@ -94,7 +94,7 @@ class GenerationTests(TestCase):
         with patch("app.services.chat.llm_available", return_value=True), \
              patch("app.services.chat.complete_with_info",
                    return_value=("工单 30 分钟升级 [1]；住宿标准 500 元 [2]。",
-                                 SimpleNamespace(model="qwen-plus"))):
+                                 SimpleNamespace(model="qwen-plus"), 42)):
             result = answer_from_chunks("问题", chunks)
         self.assertFalse(result.refused)
         self.assertEqual(len(result.used), 2)

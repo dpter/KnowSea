@@ -1,8 +1,9 @@
 /** 按业务模块分组的 API 调用，页面只依赖这里，不直接写 fetch。 */
 
-import { del, get, patch, post, postForm, put } from './client'
+import { del, get, patch, post, postForm, put, request } from './client'
 import type {
-  ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
+  ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
+  DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
   IngestJob, InstanceTestResult, KnowledgeBase, ModelChange, ModelInstance, ModelProvider, ModelRoute,
   Page, RecentUpload, RetrievalConfigItem, RetrievalDepth, SearchResult, UploadCapabilities,
 } from './types'
@@ -32,6 +33,8 @@ export const documentApi = {
   chunks: (params?: { keyword?: string; kb_id?: string; document_id?: string; vector_status?: string; page?: number; size?: number }) =>
     get<Page<ChunkItem>>('/documents/chunks', params),
   chunkStats: () => get<ChunkStats>('/documents/chunks/stats'),
+  updateChunk: (id: string, data: { content: string }) =>
+    patch<ChunkItem>(`/documents/chunks/${id}`, data),
   jobs: (params?: { status?: string; source_type?: string; kb_id?: string; keyword?: string; page?: number; size?: number }) =>
     get<Page<JobItem>>('/jobs/list', params),
   jobStats: () => get<JobStats>('/jobs/stats'),
@@ -100,12 +103,40 @@ export const chatApi = {
     issue_type?: string
   }) => post<{ id: string; status: string; priority: string }>('/chat/feedback', body),
 
-  listFeedback: () => get<FeedbackItem[]>('/chat/feedback'),
+  listFeedback: (params?: { status?: string; issue_type?: string; priority?: string; kb_id?: string }) =>
+    get<FeedbackDetail[]>('/chat/feedback', params),
+  feedbackStats: () => get<FeedbackStats>('/chat/feedback/stats'),
+  updateFeedback: (id: string, body: FeedbackUpdate) => patch<FeedbackDetail & { started_jobs: { job_id: string; document_id: string }[] }>(
+    `/chat/feedback/${id}`, body),
 }
 
 export const evaluationApi = {
-  listSets: () => get<EvaluationSetItem[]>('/evaluation-sets'),
-  listRuns: (setId?: string) => get<EvalRunItem[]>('/evaluation-sets/runs', setId ? { set_id: setId } : undefined),
+  listSets: () => get<EvalSetDetail[]>('/evaluation-sets'),
+  listRuns: (setId?: string, signal?: AbortSignal) => request<EvalRunItem[]>('/evaluation-sets/runs', {
+    query: setId ? { set_id: setId } : undefined, signal,
+  }),
+  getRun: (runId: string) => get<EvalRunDetail>(`/evaluation-sets/runs/${runId}`),
+  listCases: (setId: string) => get<EvalCase[]>(`/evaluation-sets/${setId}/cases`),
+  createSet: (body: { name: string; kb_ids: string[] }) => post<EvaluationSetItem>('/evaluation-sets', body),
+  deleteSet: (setId: string) => del<{ deleted: string }>(`/evaluation-sets/${setId}`),
+  addCase: (setId: string, body: {
+    question: string; expected_answer?: string | null; expected_docs?: string[]; should_refuse?: boolean
+  }) => post<EvalCase>(`/evaluation-sets/${setId}/cases`, body),
+  deleteCase: (caseId: string) => del<{ deleted: string }>(`/evaluation-sets/cases/${caseId}`),
   run: (setId: string, config: Record<string, any>) =>
     post<EvalRunItem>('/evaluation-sets/runs', { set_id: setId, config_snapshot: config }),
+}
+
+export const connectorApi = {
+  list: () => get<ConnectorItem[]>('/connectors'),
+  create: (body: {
+    name: string; kb_id: string; path: string; recursive?: boolean
+    security_level?: string; department?: string; tags?: string[]
+  }) => post<ConnectorItem>('/connectors', body),
+  update: (id: string, body: { name?: string; status?: 'active' | 'paused'; recursive?: boolean; path?: string }) =>
+    patch<ConnectorItem>(`/connectors/${id}`, body),
+  remove: (id: string) => del<{ deleted: string }>(`/connectors/${id}`),
+  sync: (id: string) => post<SyncRunItem>(`/connectors/${id}/sync`, {}),
+  syncRuns: (connectorId?: string) => get<SyncRunItem[]>('/connectors/sync-runs', connectorId ? { connector_id: connectorId } : undefined),
+  syncStats: () => get<SyncStats>('/connectors/sync-stats'),
 }

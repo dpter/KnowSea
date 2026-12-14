@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from typing import Any, Iterable
 
 import httpx
@@ -26,6 +27,9 @@ from app.core.logging_utils import safe_str
 from app.lm.registry import ResolvedModel, resolve_chain
 
 logger = logging.getLogger("knowsea.llm")
+
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
 
 
 class LLMError(RuntimeError):
@@ -69,10 +73,26 @@ def _headers(candidate: ResolvedModel) -> dict[str, str]:
     return headers
 
 
+def _shared_client() -> httpx.Client:
+    """进程级共享 HTTP 客户端：复用连接池。
+
+    每次调用都新建 Client 会重做一遍 TCP + TLS 握手；一次问答要走查询理解、
+    生成、可能还有裁判，降级重试时还要乘上候选数，浪费很明显。
+    trust_env=False：绕开系统代理，避免签名/鉴权头被改写。
+    """
+    global _client
+    if _client is None:
+        with _client_lock:
+            if _client is None:
+                _client = httpx.Client(trust_env=False)
+    return _client
+
+
 def _post(candidate: ResolvedModel, payload: dict[str, Any], timeout: int | None) -> httpx.Response:
-    # trust_env=False：绕开系统代理，避免签名/鉴权头被改写
-    with httpx.Client(timeout=timeout or candidate.timeout, trust_env=False) as client:
-        return client.post(_endpoint(candidate.base_url), headers=_headers(candidate), json=payload)
+    return _shared_client().post(
+        _endpoint(candidate.base_url), headers=_headers(candidate), json=payload,
+        timeout=timeout or candidate.timeout,
+    )
 
 
 def complete_with_info(
@@ -83,11 +103,12 @@ def complete_with_info(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout: int | None = None,
-) -> tuple[str, ResolvedModel]:
-    """非流式补全，同时返回实际使用的模型配置。
+) -> tuple[str, ResolvedModel, int]:
+    """非流式补全，返回 (正文, 实际使用的模型配置, 真实 token 数)。
 
     主用不可用时会降级，调用方必须用返回的实例上报模型名，
     否则会出现"回答来自降级模型、却报主用模型名"的误导。
+    token 数取接口返回的 usage；拿不到时为 0，调用方不要再用字数估算冒充。
     """
     candidates = _candidates(scene, model)
     if not candidates:
@@ -98,14 +119,19 @@ def complete_with_info(
         try:
             response = _post(candidate, _payload(candidate, messages, temperature, max_tokens, False), timeout)
             if not response.is_success:
-                raise LLMError(f"大模型返回 HTTP {response.status_code}：{response.text[:200]}")
+                raise LLMError(f"大模型返回 HTTP {response.status_code}")
             body = response.json()
             content = body["choices"][0]["message"]["content"]
             if not isinstance(content, str) or not content.strip():
                 raise LLMError("大模型返回了空内容")
             if index > 0:
                 logger.warning("场景 %s 已降级到模型 %s", scene, candidate.model)
-            return content.strip(), candidate
+            usage = body.get("usage") or {}
+            try:
+                tokens = int(usage.get("total_tokens") or 0)
+            except (TypeError, ValueError):
+                tokens = 0
+            return content.strip(), candidate, tokens
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, LLMError) as exc:
             last_error = exc
             logger.warning("模型 %s 调用失败：%s", candidate.model, safe_str(exc))
@@ -122,8 +148,8 @@ def complete(
     timeout: int | None = None,
 ) -> str:
     """一次非流式补全，返回助手文本；主用失败自动尝试降级实例。"""
-    text, _ = complete_with_info(messages, scene=scene, model=model,
-                                 temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+    text, _, _ = complete_with_info(messages, scene=scene, model=model,
+                                    temperature=temperature, max_tokens=max_tokens, timeout=timeout)
     return text
 
 
@@ -148,25 +174,27 @@ def stream(
     for candidate in candidates:
         emitted = False
         try:
-            with httpx.Client(timeout=timeout or candidate.timeout, trust_env=False) as client:
-                with client.stream("POST", _endpoint(candidate.base_url), headers=_headers(candidate),
-                                   json=_payload(candidate, messages, temperature, max_tokens, True)) as response:
-                    if not response.is_success:
-                        raise LLMError(f"大模型返回 HTTP {response.status_code}")
-                    for line in response.iter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        chunk = line[5:].strip()
-                        if chunk == "[DONE]":
-                            return
-                        try:
-                            delta = json.loads(chunk)["choices"][0].get("delta", {})
-                        except (ValueError, KeyError, IndexError, TypeError):
-                            continue
-                        piece = delta.get("content")
-                        if piece:
-                            emitted = True
-                            yield piece
+            with _shared_client().stream(
+                "POST", _endpoint(candidate.base_url), headers=_headers(candidate),
+                json=_payload(candidate, messages, temperature, max_tokens, True),
+                timeout=timeout or candidate.timeout,
+            ) as response:
+                if not response.is_success:
+                    raise LLMError(f"大模型返回 HTTP {response.status_code}")
+                for line in response.iter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        return
+                    try:
+                        delta = json.loads(chunk)["choices"][0].get("delta", {})
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue
+                    piece = delta.get("content")
+                    if piece:
+                        emitted = True
+                        yield piece
             return
         except (httpx.HTTPError, LLMError) as exc:
             last_error = exc

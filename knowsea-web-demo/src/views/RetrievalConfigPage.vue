@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { evaluationApi, retrievalApi } from '@/api'
+import { evaluationStatusText, isPendingEvaluation, useEvaluationRuns } from '@/composables/useEvaluationRuns'
+import { auth } from '@/stores/auth'
 import type {
   EvalRunItem, EvaluationSetItem, RetrievalConfigItem, RetrievalDepth, SearchResult,
 } from '@/api/types'
@@ -10,7 +12,9 @@ const loading = ref(false)
 const configs = ref<RetrievalConfigItem[]>([])
 const options = ref<RetrievalDepth[]>([])
 const sets = ref<EvaluationSetItem[]>([])
-const runs = ref<EvalRunItem[]>([])
+const { runs, refresh: loadRuns, track, pollingError } = useEvaluationRuns()
+const isAdmin = auth.isAdmin
+const hasPendingRun = computed(() => runs.value.some(isPendingEvaluation))
 
 const kbId = ref('')
 const draftDepth = ref<'fast' | 'standard' | 'deep'>('standard')
@@ -28,13 +32,12 @@ async function load() {
   loading.value = true
   try {
     const [c, o, s] = await Promise.all([
-      retrievalApi.configs(), retrievalApi.depthOptions(), evaluationApi.listSets(),
+      retrievalApi.configs(), retrievalApi.depthOptions(), isAdmin.value ? evaluationApi.listSets() : [],
     ])
     configs.value = c
     options.value = o
     sets.value = s
     if (!kbId.value && c.length) selectKb(c[0].kb_id)
-    await loadRuns()
   } catch (e: any) {
     ElMessage.error(`加载配置失败：${e?.message || '未知错误'}`)
   } finally {
@@ -42,16 +45,15 @@ async function load() {
   }
 }
 
-async function loadRuns() {
-  if (!evalSet.value) { runs.value = []; return }
-  runs.value = await evaluationApi.listRuns(evalSet.value.id)
-}
+watch(() => evalSet.value?.id, async id => {
+  try { await loadRuns(id || '') }
+  catch (e: any) { ElMessage.error(`加载评测记录失败：${e?.message || '未知错误'}`) }
+}, { immediate: true })
 
 function selectKb(id: string) {
   kbId.value = id
   draftDepth.value = (current.value?.depth || 'standard') as any
   previewResult.value = null
-  loadRuns()
 }
 
 async function save() {
@@ -65,7 +67,6 @@ async function save() {
     const i = configs.value.findIndex(c => c.kb_id === kbId.value)
     if (i >= 0) configs.value[i] = saved
     ElMessage.success('已保存，立即生效')
-    await loadRuns()
   } catch (e: any) {
     ElMessage.error(e?.message || '保存失败')
   }
@@ -90,10 +91,10 @@ async function runEval() {
   running.value = true
   try {
     const run = await evaluationApi.run(evalSet.value.id, { depth: draftDepth.value })
-    await loadRuns()
-    ElMessage.success(`评测完成 · Recall@5 ${run.recall_at_5.toFixed(3)} · MRR ${run.mrr.toFixed(3)}`)
+    track(run)
+    ElMessage.success('评测已排队，可以离开此页')
   } catch (e: any) {
-    ElMessage.error(e?.message || '评测失败')
+    ElMessage.error(e?.message || '提交评测失败')
   } finally {
     running.value = false
   }
@@ -105,7 +106,7 @@ function depthOf(run: EvalRunItem) {
 function labelOf(depth: string) {
   return options.value.find(o => o.depth === depth)?.label || depth
 }
-function metric(v: number) { return Number(v || 0).toFixed(3) }
+function metric(v: number | null | undefined) { return v == null ? '—' : Number(v).toFixed(3) }
 
 onMounted(load)
 </script>
@@ -191,17 +192,21 @@ onMounted(load)
       <div v-else class="empty">输入问题并点"试搜"，查看实际会进入答案的证据</div>
     </el-card>
 
-    <el-card class="section-card" shadow="never">
+    <el-card v-if="isAdmin" class="section-card" shadow="never">
       <template #header>
         <div class="card-head">
           <span class="section-title">评测验证</span>
           <div class="card-actions">
             <span class="muted" v-if="evalSet">当前评测集：{{ evalSet.name }}</span>
-            <el-button size="small" type="primary" :loading="running" @click="runEval">用「{{ selectedOption?.label }}」档跑评测</el-button>
+            <el-button size="small" type="primary" :loading="running" :disabled="!evalSet || hasPendingRun" @click="runEval">用「{{ selectedOption?.label }}」档跑评测</el-button>
           </div>
         </div>
       </template>
+      <el-alert v-if="pollingError" title="暂时无法查询进度，后台任务不受影响" type="warning" :closable="false" />
       <el-table :data="runs" size="small" border>
+        <el-table-column label="状态" min-width="145">
+          <template #default="{ row }"><span :title="row.error_message || ''">{{ evaluationStatusText(row) }}</span></template>
+        </el-table-column>
         <el-table-column label="时间" width="170">
           <template #default="{ row }">{{ String(row.created_at).replace('T', ' ').slice(0, 19) }}</template>
         </el-table-column>

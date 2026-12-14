@@ -12,7 +12,10 @@ from app.core.config import BASE_DIR, settings
 from app.core.errors import BadRequestError
 from app.db.models import Document
 
-FORMATS = {".pdf", ".md", ".txt"}
+from app.integrations.parsers.office import OFFICE_SUFFIXES
+
+# 受管原件支持的格式：Office 文件在本地解析，不依赖 MinerU
+FORMATS = {".pdf", ".md", ".txt"} | OFFICE_SUFFIXES
 BUFFER_SIZE = 1024 * 1024
 
 
@@ -53,7 +56,7 @@ def stage_upload(source: BinaryIO, filename: str, doc_id: str, limit: int) -> tu
 
 
 def managed_path(doc: Document) -> Path:
-    if doc.source_type != "upload" or not doc.content_hash or not doc.source_uri:
+    if (doc.source_type not in ("upload", "connector") or not doc.content_hash or not doc.source_uri):
         raise BadRequestError("文档没有受管上传原件", code="UNMANAGED_SOURCE")
     path = Path(doc.source_uri)
     resolved = (path if path.is_absolute() else BASE_DIR / path).resolve()

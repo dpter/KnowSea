@@ -4,12 +4,12 @@
 """
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -26,6 +26,7 @@ from app.import_process.source import BUFFER_SIZE, managed_path, stage_upload, s
 from app.schemas.common import Page
 from app.schemas.knowledge import (
     ChunkOut,
+    ChunkUpdate,
     DocumentCreate,
     DocumentOut,
     DocumentUpdate,
@@ -37,6 +38,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseUpdate,
     RecentUploadOut,
 )
+from app.services.chunk_edit import update_chunk
 from app.services.ingest import enqueue, process_document
 
 kb_router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -76,6 +78,32 @@ def _load_document(db: Session, scope: AccessScope, document_id: str) -> Documen
     return doc
 
 
+def _apply_scope(stmt, scope: AccessScope, kb_column=Document.kb_id):
+    """把访问范围下推到 SQL：知识库 + 密级 + 部门，三者必须一起下推。
+
+    只过滤知识库会让密级受限的用户读到「机密」文档的正文——列表接口一旦漏掉
+    密级条件，检索阶段做的权限裁剪就被绕过了。语句必须已经 join 了 Document。
+    """
+    if scope.is_admin:
+        return stmt
+    if scope.kb_ids is not None:
+        stmt = stmt.where(kb_column.in_(scope.kb_ids or [""]))
+    if scope.security_levels is not None:
+        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
+    if scope.departments is not None:
+        stmt = stmt.where(Document.department.in_(scope.departments or [""]))
+    return stmt
+
+
+def _count(db: Session, stmt) -> int:
+    """分页总数走 COUNT 子查询。
+
+    不要写成 len(db.scalars(stmt).all())：那会把当前过滤条件下的整表实体
+    （切片还带两个 Text 字段）全部物化出来，只为取一个数。
+    """
+    return db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+
+
 def _chunk_out(chunk: Chunk) -> ChunkOut:
     """切片输出附带图片访问地址，图片一律经接口读取，不暴露对象存储。"""
     out = ChunkOut.model_validate(chunk)
@@ -101,7 +129,7 @@ def list_kb(
         stmt = stmt.where(KnowledgeBase.name.contains(keyword))
     if not scope.is_admin and scope.kb_ids is not None:
         stmt = stmt.where(KnowledgeBase.id.in_(scope.kb_ids or [""]))
-    total = len(db.scalars(stmt).all())
+    total = _count(db, stmt)
     items = db.scalars(stmt.offset((page - 1) * size).limit(size)).all()
     return Page(items=[KnowledgeBaseOut.model_validate(i) for i in items],
                 total=total, page=page, size=size)
@@ -526,8 +554,7 @@ def list_all_chunks(
         Document, Chunk.document_id == Document.id).join(
         KnowledgeBase, Chunk.kb_id == KnowledgeBase.id)
 
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Chunk.kb_id.in_(scope.kb_ids or [""]))
+    stmt = _apply_scope(stmt, scope, Chunk.kb_id)
     if keyword:
         stmt = stmt.where(Chunk.content.contains(keyword))
     if kb_id:
@@ -537,7 +564,7 @@ def list_all_chunks(
     if vector_status:
         stmt = stmt.where(Chunk.vector_status == vector_status)
 
-    total = len(db.scalars(stmt).all())
+    total = _count(db, stmt)
     rows = db.execute(stmt.order_by(Chunk.created_at.desc(), Chunk.id)
                       .offset((page - 1) * size).limit(size)).all()
     items = []
@@ -549,24 +576,49 @@ def list_all_chunks(
     return Page(items=items, total=total, page=page, size=size)
 
 
+@chunk_router.patch("/chunks/{chunk_id}", response_model=ChunkOut, summary="人工修改切片正文")
+def update_chunk_content(
+    chunk_id: str,
+    payload: ChunkUpdate,
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    """改正文后重算质量分并只对这一片重新向量化；权限与读取该文档一致。"""
+    chunk = db.get(Chunk, chunk_id)
+    if not chunk:
+        raise NotFoundError("chunk", chunk_id)
+    document = _load_document(db, scope, chunk.document_id)
+    updated = update_chunk(db, chunk, document, payload.content, scope.username or scope.user_id)
+    return _chunk_out(updated)
+
+
 @chunk_router.get("/chunks/stats", summary="切片统计")
 def chunk_stats(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    stmt = select(Chunk)
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Chunk.kb_id.in_(scope.kb_ids or [""]))
-    rows = db.scalars(stmt).all()
-    ready = [c for c in rows if c.vector_status == "ready"]
+    # 切片是最大的表（实测近 4000 行，每行还带 content / search_text 两个 Text 字段），
+    # 统计必须走 SQL 条件聚合，不能把整表实体拉进内存再在 Python 里数
+    ready = Chunk.vector_status == "ready"
+    stmt = select(
+        func.count(Chunk.id),
+        func.sum(case((ready, 1), else_=0)),
+        func.sum(case((Chunk.vector_status == "failed", 1), else_=0)),
+        func.sum(case((Chunk.vector_status == "pending", 1), else_=0)),
+        func.sum(case((and_(ready, Chunk.quality_score > 0, Chunk.quality_score < 0.5), 1), else_=0)),
+        func.sum(case((and_(ready, func.coalesce(Chunk.hit_count, 0) == 0), 1), else_=0)),
+        func.avg(case((ready, Chunk.quality_score), else_=None)),
+    ).select_from(Chunk).join(Document, Chunk.document_id == Document.id)
+    stmt = _apply_scope(stmt, scope, Chunk.kb_id)
+    total, ready_n, failed, pending, low_quality, never_hit, avg_quality = db.execute(stmt).one()
     return {
-        "total": len(rows),
-        "ready": len(ready),
-        "failed": sum(1 for c in rows if c.vector_status == "failed"),
-        "pending": sum(1 for c in rows if c.vector_status == "pending"),
-        "low_quality": sum(1 for c in ready if c.quality_score > 0 and c.quality_score < 0.5),
-        "never_hit": sum(1 for c in ready if c.hit_count == 0),
-        "avg_quality": round(sum(c.quality_score for c in ready) / len(ready), 3) if ready else 0.0,
+        "total": total or 0,
+        "ready": ready_n or 0,
+        "failed": failed or 0,
+        "pending": pending or 0,
+        "low_quality": low_quality or 0,
+        "never_hit": never_hit or 0,
+        "avg_quality": round(float(avg_quality), 3) if avg_quality is not None else 0.0,
     }
 
 
@@ -585,12 +637,7 @@ def list_all_documents(
     """跨库文档列表；权限在 SQL 层下推，密级按用户可见范围过滤。"""
     stmt = select(Document, KnowledgeBase.name).join(
         KnowledgeBase, Document.kb_id == KnowledgeBase.id)
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
-    if scope.security_levels is not None and not scope.is_admin:
-        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
-    if scope.departments is not None and not scope.is_admin:
-        stmt = stmt.where(Document.department.in_(scope.departments or [""]))
+    stmt = _apply_scope(stmt, scope)
     if keyword:
         stmt = stmt.where(or_(Document.title.contains(keyword),
                               Document.uploader.contains(keyword)))
@@ -599,7 +646,7 @@ def list_all_documents(
     if status:
         stmt = stmt.where(Document.status == status)
 
-    total = len(db.scalars(stmt).all())
+    total = _count(db, stmt)
     rows = db.execute(stmt.order_by(Document.updated_at.desc(), Document.id)
                       .offset((page - 1) * size).limit(size)).all()
     items = []
@@ -615,11 +662,7 @@ def document_stats(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    stmt = select(Document)
-    if scope.kb_ids is not None and not scope.is_admin:
-        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
-    if scope.security_levels is not None and not scope.is_admin:
-        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
+    stmt = _apply_scope(select(Document), scope)
     rows = db.scalars(stmt).all()
     today = date.today().isoformat()
     soon = (date.today() + timedelta(days=30)).isoformat()
@@ -661,7 +704,7 @@ def list_jobs(
     if keyword:
         stmt = stmt.where(or_(Document.title.contains(keyword), IngestJob.id.contains(keyword)))
 
-    total = len(db.scalars(stmt).all())
+    total = _count(db, stmt)
     rows = db.execute(stmt.order_by(IngestJob.created_at.desc(), IngestJob.id)
                       .offset((page - 1) * size).limit(size)).all()
     items = []
@@ -678,19 +721,26 @@ def job_stats(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    stmt = select(IngestJob).outerjoin(
-        Document, IngestJob.document_id == Document.id)
+    stmt = select(
+        func.count(IngestJob.id),
+        func.sum(case((IngestJob.status.in_(("queued", "running")), 1), else_=0)),
+        func.sum(case((IngestJob.status == "success", 1), else_=0)),
+        func.sum(case((IngestJob.status.in_(("failed", "cancelled")), 1), else_=0)),
+        func.sum(case((IngestJob.source_type == "upload", 1), else_=0)),
+        func.sum(case((IngestJob.source_type == "connector", 1), else_=0)),
+        func.avg(func.coalesce(IngestJob.duration_ms, 0)),
+    ).select_from(IngestJob).outerjoin(Document, IngestJob.document_id == Document.id)
     if scope.kb_ids is not None and not scope.is_admin:
         stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
-    rows = db.scalars(stmt).all()
+    total, running, success, failed, upload, connector, avg_ms = db.execute(stmt).one()
     return {
-        "total": len(rows),
-        "running": sum(1 for j in rows if j.status in ("queued", "running")),
-        "success": sum(1 for j in rows if j.status == "success"),
-        "failed": sum(1 for j in rows if j.status in ("failed", "cancelled")),
-        "upload": sum(1 for j in rows if j.source_type == "upload"),
-        "connector": sum(1 for j in rows if j.source_type == "connector"),
-        "avg_duration_ms": int(sum(j.duration_ms or 0 for j in rows) / len(rows)) if rows else 0,
+        "total": total or 0,
+        "running": running or 0,
+        "success": success or 0,
+        "failed": failed or 0,
+        "upload": upload or 0,
+        "connector": connector or 0,
+        "avg_duration_ms": int(avg_ms) if avg_ms is not None else 0,
     }
 
 
@@ -724,12 +774,16 @@ def failure_stats(
         if code in _MANUAL_CODES:
             manual += 1
 
-    today = date.today().isoformat()
-    retried_today = 0
-    for job in db.scalars(select(IngestJob).where(IngestJob.attempt > 0)).all():
-        updated = job.updated_at.isoformat() if job.updated_at else ""
-        if updated[:10] == today:
-            retried_today += 1
+    # 只数今天、且只在当前用户可见范围内重试过的任务：
+    # 原来既全表扫描又完全不带权限条件，非管理员也能统计到全库
+    day_start = datetime.combine(date.today(), datetime.min.time())
+    retried_stmt = (select(func.count(IngestJob.id))
+                    .select_from(IngestJob)
+                    .outerjoin(Document, IngestJob.document_id == Document.id)
+                    .where(IngestJob.attempt > 0, IngestJob.updated_at >= day_start))
+    if scope.kb_ids is not None and not scope.is_admin:
+        retried_stmt = retried_stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    retried_today = db.scalar(retried_stmt) or 0
 
     suggestions = [
         {"code": code, "count": count,

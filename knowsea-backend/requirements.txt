@@ -9,8 +9,7 @@ httpx>=0.27.0
 # 对象存储（dataset_rag 路线）
 minio>=7.2.0
 
-# 文本切分（dataset_rag 路线）
-langchain-text-splitters>=0.2.0
+# 入库管线编排
 langgraph>=1.0,<2
 
 # Milvus 向量库 + BGE-M3 嵌入模型（真实向量检索）
@@ -25,4 +24,11 @@ python-dotenv>=1.0.1
 # 数据库：MySQL 8.4 + SQLAlchemy 2.x
 SQLAlchemy>=2.0.35
 pymysql>=1.1.0
-alembic>=1.13.0
+
+# 模型密钥加密入库（app/core/secrets.py 顶层硬依赖，缺了应用无法启动）
+pycryptodome>=3.20.0
+
+# Office 文档本地解析（Word / Excel / PPT，不依赖外部服务）
+python-docx>=1.1.0
+openpyxl>=3.1.0
+python-pptx>=0.6.23
