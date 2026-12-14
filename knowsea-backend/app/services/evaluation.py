@@ -99,16 +99,8 @@ def evaluate_cases(
     # 放在循环里等于每个用例都白付一遍路由查询和密钥派生
     judge_ready = llm_available("judge")
 
-    # 配置快照必须真正影响检索，否则"换档位再评测"只是换个标签。
-    # 快照来自表单：{"depth": "fast"} 或 {"depth": "deep", "top_k": 10}。
-    depth = str(config_snapshot.get("depth") or retrieval_config.DEFAULT_DEPTH)
-    if depth not in retrieval_config.DEPTH_PRESETS:
-        depth = retrieval_config.DEFAULT_DEPTH
-    preset = dict(retrieval_config.DEPTH_PRESETS[depth])
-    for key in ("top_k", "recall_depth", "threshold", "rerank_enabled"):
-        if key in config_snapshot and config_snapshot[key] not in (None, ""):
-            preset[key] = config_snapshot[key]
-    effective = {"depth": depth, **preset}
+    # 旧任务可能只存了档位；新任务已在入队时冻结全部参数，不回读当前配置。
+    effective = retrieval_config.merge_config(config_snapshot.get("depth"), config_snapshot)
 
     recall_hits: list[float] = []
     reciprocal_ranks: list[float] = []
@@ -122,14 +114,8 @@ def evaluate_cases(
 
     for index_done, case in enumerate(cases, start=1):
         expected = {str(x) for x in (case.expected_docs or [])}
-        request = SearchRequest(
-            query=case.question,
-            knowledge_base_ids=kb_ids,
-            top_k=int(effective["top_k"]),
-            threshold=float(effective["threshold"]),
-            recall_depth=int(effective["recall_depth"]),
-            rerank_enabled=bool(effective["rerank_enabled"]),
-        )
+        request = retrieval_config.apply_to_search(
+            effective, SearchRequest(query=case.question, knowledge_base_ids=kb_ids))
         # 生成、裁判可能耗时很长，进入远程模型调用前归还检索使用的连接。
         with session_factory() as db:
             result = retriever.search(db, request, access=access)

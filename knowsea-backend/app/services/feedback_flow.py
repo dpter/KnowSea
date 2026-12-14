@@ -20,13 +20,12 @@ TERMINAL = ("backflowed", "ignored")
 
 def cited_document_ids(db: Session, feedback: Feedback, limit: int = 3) -> list[str]:
     """答案引用过的文档，按引用顺序去重。"""
-    chunk_ids = [str(item.get("chunk_id")) for item in (feedback.citations or [])
-                 if isinstance(item, dict) and item.get("chunk_id")]
-    if not chunk_ids:
-        return []
-    document_of = dict(db.execute(
-        select(Chunk.id, Chunk.document_id).where(Chunk.id.in_(chunk_ids))).all())
-    return list(dict.fromkeys(document_of[c] for c in chunk_ids if c in document_of))[:limit]
+    # 新消息保留文档 ID，切片重建后仍然有效；旧引用才按切片反查。
+    refs = [ref for ref in feedback.citations or [] if isinstance(ref, dict)]
+    legacy = [ref["chunk_id"] for ref in refs if ref.get("chunk_id") and not ref.get("document_id")]
+    lookup = dict(db.execute(select(Chunk.id, Chunk.document_id).where(Chunk.id.in_(legacy))).all()) if legacy else {}
+    ids = [ref.get("document_id") or lookup.get(ref.get("chunk_id")) for ref in refs]
+    return list(dict.fromkeys(doc_id for doc_id in ids if doc_id))[:limit]
 
 
 def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> list[tuple[str, str]]:
@@ -37,12 +36,13 @@ def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> lis
             raise NotFoundError("evaluation_set", payload.set_id or "")
         if feedback.eval_case_id:
             raise ConflictError("该反馈已转为评测用例", code="FEEDBACK_ALREADY_BACKFLOWED")
+        expected = (payload.expected_answer or "").strip() or None
+        if feedback.feedback_type == "correct" and not payload.should_refuse and not expected:
+            raise BadRequestError("请先确认并填写正确答案", code="EXPECTED_ANSWER_REQUIRED")
         case = EvaluationCase(
             id=new_id("case"), set_id=eval_set.id, question=feedback.question,
-            # 纠错类反馈自带正确答案；没有填写时留空，由评测人员后续补充
-            expected_answer=payload.expected_answer or (
-                feedback.answer if feedback.feedback_type == "correct" else None),
-            expected_docs=list(payload.expected_docs or cited_document_ids(db, feedback)),
+            expected_answer=None if payload.should_refuse else expected,
+            expected_docs=[] if payload.should_refuse else list(payload.expected_docs or cited_document_ids(db, feedback)),
             tags=["来自反馈", feedback.feedback_type, payload.issue_type or feedback.issue_type or "未分类"],
             should_refuse=1 if payload.should_refuse else 0,
         )
@@ -72,7 +72,6 @@ def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> lis
             feedback.backflow_target = None
         elif not feedback.backflow_target:
             feedback.backflow_target = "manual"  # 线下已处理，系统内只留记录
-    db.commit()
 
     # 重新入库与"重新处理文档"一致：每个文档一个任务；文档正在处理时跳过
     pending: list[tuple[str, str]] = []
@@ -81,15 +80,17 @@ def apply_update(db: Session, feedback: Feedback, payload, operator: str) -> lis
 
         for document_id in document_ids:
             document = db.get(Document, document_id)
-            if not document or document.active_job_id:
+            if not document or document.active_job_id or document.status in ("inactive", "deleted"):
                 continue
             try:
                 job = enqueue(db, document, operator)
             except ConflictError:
                 continue
-            db.commit()
-            db.refresh(job)
             pending.append((job.id, document.id))
+        if not pending:
+            raise ConflictError("没有可重新入库的文档，请检查文档状态或稍后重试", code="NO_AVAILABLE_DOCUMENT")
+    # 反馈状态和已排队的任务一起提交，不能先标为已回流再发现没有任务。
+    db.commit()
     return pending
 
 

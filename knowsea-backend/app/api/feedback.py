@@ -41,6 +41,7 @@ class FeedbackUpdate(BaseModel):
 def _serialize(f: Feedback) -> dict:
     return {
         "id": f.id, "source": f.source, "question": f.question, "answer": f.answer,
+        "message_id": f.message_id, "correction": f.correction,
         "citations": f.citations or [], "feedback_type": f.feedback_type, "issue_type": f.issue_type,
         "priority": f.priority, "status": f.status, "kb_id": f.kb_id, "handler": f.handler,
         "resolution": f.resolution, "backflow_target": f.backflow_target, "eval_case_id": f.eval_case_id,

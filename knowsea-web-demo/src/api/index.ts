@@ -99,6 +99,8 @@ export const chatApi = {
     answer?: string
     feedback_type: 'like' | 'dislike' | 'correct' | 'miss'
     session_id?: string
+    message_id?: string
+    correction?: string
     kb_id?: string
     issue_type?: string
   }) => post<{ id: string; status: string; priority: string }>('/chat/feedback', body),

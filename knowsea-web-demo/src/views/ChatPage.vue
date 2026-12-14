@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { iconMap } from '@/data/menu'
 import { chatApi, knowledgeApi } from '@/api'
 import { checkBackend } from '@/api/client'
@@ -10,7 +10,7 @@ import type { KnowledgeBase } from '@/api/types'
 interface Citation { doc: string; loc: string; quote: string; score: string; images?: string[] }
 interface TraceStep { name: string; detail: string; cost: string }
 interface Message {
-  id: number
+  id: string
   role: 'user' | 'assistant'
   content: string
   time: string
@@ -32,7 +32,9 @@ const input = ref('')
 const messagesRef = ref<HTMLElement | null>(null)
 const drawer = ref(false)
 const activeMessage = ref<Message | null>(null)
-let msgId = 1
+let nextLocalId = 0
+const historyLoading = ref(false)
+const busy = computed(() => historyLoading.value || messages.value.some(m => m.thinking))
 
 /** 后端在首轮提问后才返回 session_id，之后同一会话的消息都带上它才有真正的多轮上下文 */
 const currentSessionId = ref('')
@@ -66,15 +68,14 @@ async function loadKnowledgeBases() {
 
 async function send(question?: string) {
   const q = (question ?? input.value).trim()
-  if (!q) return
+  if (!q || busy.value) return
   const seq = reqSeq
   input.value = ''
-  messages.value.push({ id: msgId++, role: 'user', content: q, time: now() })
-  const replyId = msgId++
-  messages.value.push({ id: replyId, role: 'assistant', content: '', time: now(), thinking: true })
+  // 临时键不与服务端消息共用命名空间，直接更新本轮占位对象。
+  const user = reactive<Message>({ id: `local-${++nextLocalId}`, role: 'user', content: q, time: now() })
+  const msg = reactive<Message>({ id: `local-${++nextLocalId}`, role: 'assistant', content: '', time: now(), thinking: true })
+  messages.value.push(user, msg)
   scrollBottom()
-
-  const msg = messages.value.find(m => m.id === replyId)!
   try {
     // 检索、接地性判断、引用和轨迹全部来自后端，失败时不再本地编造答案
     const result = await chatApi.completions({
@@ -85,6 +86,8 @@ async function send(question?: string) {
     })
     if (seq !== reqSeq) return // 等待期间用户已切换 / 新建会话，此响应已过期
     apiOnline.value = true
+    user.id = result.user_message_id
+    msg.id = result.assistant_message_id
     msg.content = result.answer
     msg.refused = result.refused
     msg.citations = result.citations.map(c => ({
@@ -125,8 +128,20 @@ async function feedback(msg: Message, type: string) {
     return
   }
   const mapped = feedbackMap[type]
-  if (!mapped) return
+  const sessionId = currentSessionId.value
+  if (!mapped || !sessionId) return
+  let correction: string | undefined
+  if (type === '纠错') {
+    try {
+      const { value } = await ElMessageBox.prompt('请填写建议的正确内容或指出问题，提交后由复核人员确认。', '纠错', {
+        inputType: 'textarea', confirmButtonText: '提交复核', cancelButtonText: '取消',
+        inputValidator: text => !!text?.trim() && text.length <= 4000 || '请填写 1 至 4000 字的纠错内容',
+      })
+      correction = value.trim()
+    } catch { return }
+  }
   const idx = messages.value.findIndex(m => m.id === msg.id)
+  if (idx < 0 || sessionId !== currentSessionId.value) return
   const question = messages.value.slice(0, idx).reverse().find(m => m.role === 'user')?.content || ''
 
   try {
@@ -134,8 +149,9 @@ async function feedback(msg: Message, type: string) {
       question,
       answer: msg.content,
       feedback_type: mapped,
-      session_id: currentSessionId.value || undefined,
-      kb_id: kb.value || undefined,
+      session_id: sessionId,
+      message_id: msg.id,
+      correction,
       issue_type: type === '转人工' ? '转人工' : undefined,
     })
     apiOnline.value = true
@@ -152,6 +168,8 @@ async function feedback(msg: Message, type: string) {
 /** 新建会话不伪造本地 id：清空上下文，等首轮提问后由后端返回真实 session_id */
 function newSession() {
   reqSeq++ // 让旧会话仍在途的请求作废
+  historyLoading.value = false
+  drawer.value = false
   currentSessionId.value = ''
   messages.value = []
   sessions.value.forEach(s => { s.active = false })
@@ -160,25 +178,29 @@ function newSession() {
 /** 切换历史会话时从后端拉取消息；过期响应按序号丢弃，避免覆盖新会话内容 */
 async function selectSession(session: SessionItem) {
   const seq = ++reqSeq
+  historyLoading.value = true
+  drawer.value = false
   sessions.value.forEach(s => { s.active = s.id === session.id })
   currentSessionId.value = session.id
   messages.value = [] // 先清空，避免加载期间仍显示上一个会话的消息
   try {
     const list = await chatApi.messages(session.id)
     if (seq !== reqSeq) return
-    messages.value = list.map((m, i) => ({
-      id: i + 1,
+    kb.value = list[list.length - 1]?.kb_id ?? ''
+    messages.value = list.map(m => ({
+      id: m.id,
       role: m.role,
       content: m.content,
       time: fmtTime(m.created_at),
       citations: (m.citations || []).map((c: any) => ({
-        doc: c.document_title, loc: c.loc, quote: c.content, score: String(c.score),
+        doc: c.document_title || c.doc, loc: c.loc, quote: c.content || '', score: String(c.score),
         images: c.images || [],
       })),
       trace: (m.trace || []).map((t: any) => ({
         name: t.stage, detail: t.detail, cost: `${t.cost_ms}ms`,
       })),
-      feedback: m.feedback,
+      feedback: ({ like: '赞', dislike: '踩', correct: '纠错', miss: '未命中' } as Record<string, string>)[m.feedback],
+      refused: !!m.refuse_reason,
     }))
     apiOnline.value = true
   } catch (e: any) {
@@ -186,11 +208,13 @@ async function selectSession(session: SessionItem) {
     apiOnline.value = false
     ElMessage.error(`会话消息加载失败：${e?.message || '未知错误'}`)
     console.warn('[knowsea] 会话加载失败：', e)
+  } finally {
+    if (seq === reqSeq) historyLoading.value = false
   }
 }
 
 function fmtTime(value?: string) {
-  if (!value) return now()
+  if (!value) return '—'
   const date = new Date(value)
   return Number.isNaN(date.getTime())
     ? String(value)
@@ -198,20 +222,25 @@ function fmtTime(value?: string) {
 }
 
 onMounted(async () => {
-  apiOnline.value = await checkBackend()
-  if (!apiOnline.value) return
-  await loadKnowledgeBases()
+  const initialSeq = reqSeq
+  historyLoading.value = true
   try {
+    apiOnline.value = await checkBackend()
+    if (!apiOnline.value) return
+    await loadKnowledgeBases()
     const list = await chatApi.sessions()
+    if (initialSeq !== reqSeq) return
     // 无论是否为空都覆盖本地状态：后端没有会话时展示空态，而不是残留假历史
     sessions.value = list.map((s: any, i: number) => ({
-      id: String(s.id), title: s.title, time: i === 0 ? '今天' : '历史', active: i === 0,
+      id: String(s.id), title: s.title, time: s.created_at ? new Date(s.created_at).toLocaleDateString('zh-CN') : '—', active: i === 0,
     }))
     if (sessions.value.length) await selectSession(sessions.value[0])
   } catch (e: any) {
     apiOnline.value = false
     ElMessage.error(`会话列表加载失败：${e?.message || '未知错误'}`)
     console.warn('[knowsea] 会话列表加载失败：', e)
+  } finally {
+    if (initialSeq === reqSeq) historyLoading.value = false
   }
 })
 
@@ -246,7 +275,7 @@ const activeQuestion = computed(() => {
         <span class="chat-title">对话工作台</span>
         <el-divider direction="vertical" />
         <span class="toolbar-label">知识库</span>
-        <el-select v-model="kb" size="default" style="width: 180px">
+        <el-select v-model="kb" :disabled="busy" size="default" style="width: 180px">
           <el-option label="全部知识库" value="" />
           <el-option v-for="k in kbOptions" :key="k.id" :label="k.name" :value="k.id" />
         </el-select>
@@ -272,13 +301,13 @@ const activeQuestion = computed(() => {
       </div>
 
       <div class="chat-main card-surface">
-        <div ref="messagesRef" class="messages">
-          <div v-if="!messages.length" class="chat-welcome">
+        <div ref="messagesRef" v-loading="historyLoading" class="messages">
+          <div v-if="!historyLoading && !messages.length" class="chat-welcome">
             <div class="welcome-logo">知</div>
             <h3>你好，我是知海</h3>
             <p>基于企业知识库为你解答，答案会附带可点击的文档溯源</p>
             <div class="quick-list">
-              <el-button v-for="q in quickQuestions" :key="q" round @click="send(q)">{{ q }}</el-button>
+              <el-button v-for="q in quickQuestions" :key="q" round :disabled="busy" @click="send(q)">{{ q }}</el-button>
             </div>
           </div>
 
@@ -310,7 +339,7 @@ const activeQuestion = computed(() => {
               <div v-if="m.role === 'assistant' && !m.thinking && !m.error" class="msg-actions">
                 <el-button link size="small" :type="m.feedback === '赞' ? 'success' : undefined" @click="feedback(m, '赞')">👍 有用</el-button>
                 <el-button link size="small" :type="m.feedback === '踩' ? 'danger' : undefined" @click="feedback(m, '踩')">👎 没用</el-button>
-                <el-button link size="small" @click="feedback(m, '纠错')">纠错</el-button>
+                <el-button link size="small" :type="m.feedback === '纠错' ? 'success' : undefined" @click="feedback(m, '纠错')">纠错</el-button>
                 <el-button link size="small" @click="feedback(m, '转人工')">转人工</el-button>
                 <el-button link size="small" @click="feedback(m, '收藏')">收藏</el-button>
                 <el-button link size="small" @click="openTrace(m)">查看命中轨迹</el-button>
@@ -322,12 +351,12 @@ const activeQuestion = computed(() => {
         <div class="composer">
           <div class="quick-row">
             <span>试试：</span>
-            <el-button v-for="q in quickQuestions.slice(0, 3)" :key="q" link type="primary" size="small" @click="send(q)">{{ q }}</el-button>
+            <el-button v-for="q in quickQuestions.slice(0, 3)" :key="q" link type="primary" size="small" :disabled="busy" @click="send(q)">{{ q }}</el-button>
           </div>
           <div class="input-row">
             <el-input v-model="input" type="textarea" :rows="2" resize="none" placeholder="输入问题，Enter 发送，Shift + Enter 换行"
               @keydown.enter.exact.prevent="send()" />
-            <el-button type="primary" class="send-btn" @click="send()">
+            <el-button type="primary" class="send-btn" :disabled="busy" @click="send()">
               <el-icon><component :is="iconMap.Promotion" /></el-icon> 发送
             </el-button>
           </div>

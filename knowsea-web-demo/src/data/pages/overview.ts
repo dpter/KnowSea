@@ -1,62 +1,19 @@
 import { col, page, rows, statusMap } from './shared'
 
 export const overviewPages = {
-  '/overview/workbench/overview': page('核心看板', '平台运营全景 · 知识资产、检索效果与成本趋势', [
+  '/overview/workbench/overview': page('核心看板', '资产为当前总量，满意度按累计赞踩计算；问答量、平均置信度、时延及成本按今日（UTC+8）统计。无数据时显示「—」。', [
     {
-      type: 'stats', title: '核心指标（近 24 小时）',
+      type: 'stats', title: '核心指标',
       items: [
-        { label: '知识库数量', value: 12, unit: '个', trend: '+2 本月', icon: 'FolderOpened', tone: 'primary' },
-        { label: '文档总数', value: '3,842', unit: '份', trend: '+128 今日', icon: 'Document', tone: 'primary' },
-        { label: '切片总量', value: '58,206', unit: '条', trend: '+2,104 今日', icon: 'Files', tone: 'info' },
-        { label: '今日问答量', value: '1,286', unit: '次', trend: '+12.6%', icon: 'ChatDotRound', tone: 'success' },
-        { label: '检索命中率', value: '92.4', unit: '%', trend: '+1.8%', icon: 'Aim', tone: 'success' },
-        { label: '问答满意度', value: '94.1', unit: '%', trend: '+0.7%', icon: 'Collection', tone: 'success' },
-        { label: '平均响应时延', value: '1.8', unit: 's', trend: '-0.3s', icon: 'Timer', tone: 'info' },
-        { label: '今日模型成本', value: '236.50', unit: '元', trend: '+8.2%', icon: 'Coin', tone: 'warning' },
+        { label: '知识库数量', value: '—', unit: '个', icon: 'FolderOpened', tone: 'primary' },
+        { label: '文档总数', value: '—', unit: '份', icon: 'Document', tone: 'primary' },
+        { label: '切片总量', value: '—', unit: '条', icon: 'Files', tone: 'info' },
+        { label: '问答满意度', value: '—', unit: '%', icon: 'Collection', tone: 'success' },
+        { label: '今日问答量', value: '—', unit: '次', icon: 'ChatDotRound', tone: 'success' },
+        { label: '平均置信度', value: '—', unit: '%', icon: 'Aim', tone: 'success' },
+        { label: '平均响应时延', value: '—', unit: 's', icon: 'Timer', tone: 'info' },
+        { label: '今日模型成本', value: '—', unit: '元', icon: 'Coin', tone: 'warning' },
       ],
-    },
-    {
-      type: 'chart', title: '问答量与命中率趋势', description: '按天统计，命中率 = 有效召回问答 / 总问答',
-      chartType: 'line', height: 300,
-      xAxis: ['12-05', '12-06', '12-07', '12-08', '12-09', '12-10', '12-11'],
-      series: [
-        { name: '问答量', data: [986, 1102, 1045, 1230, 1188, 1274, 1286] },
-        { name: '有效命中', data: [880, 1001, 952, 1140, 1102, 1175, 1188] },
-      ],
-    },
-    {
-      type: 'chart', title: '热门知识库调用分布', chartType: 'bar', height: 280, unit: '次',
-      xAxis: ['客服FAQ', '工装设备', '制度规范', '产品手册', 'HR政策'],
-      series: [{ name: '调用次数', data: [482, 361, 245, 128, 70] }],
-    },
-    {
-      type: 'chart', title: '问题类型构成', chartType: 'pie', height: 280,
-      xAxis: ['业务咨询', '设备故障', '制度查询', '操作指引', '其他'],
-      series: [{ name: '问题占比', data: [38, 26, 18, 12, 6] }],
-    },
-    {
-      type: 'table', title: '最近问答', description: '点击指标可钻取到会话记录、文档或评测报告',
-      columns: [
-        col('id', '会话 ID', { width: 130, valueType: 'mono' }),
-        col('question', '问题', { minWidth: 260 }),
-        col('kb', '命中知识库', { width: 140 }),
-        col('docs', '溯源文档', { width: 180 }),
-        col('status', '状态', { width: 100, valueType: 'tag', tagMap: statusMap }),
-        col('latency', '时延', { width: 90 }),
-        col('time', '时间', { width: 150 }),
-      ],
-      data: rows(
-        ['id', 'question', 'kb', 'docs', 'status', 'latency', 'time'],
-        [
-          'Q-20261211-0881|设备点检表在哪里下载？|工装设备库|设备点检表 V3.2.pdf|生效|1.2s|2026-12-11 13:58',
-          'Q-20261211-0880|差旅报销标准是多少？|制度规范库|差旅管理制度 V2.1.docx|生效|1.6s|2026-12-11 13:52',
-          'Q-20261211-0879|工单超时如何升级处理？|客服 FAQ 库|工单处理 SOP.md|生效|1.9s|2026-12-11 13:47',
-          'Q-20261211-0878|产线 A 设备报警代码 E027|工装设备库|—|未命中|0.8s|2026-12-11 13:41',
-          'Q-20261211-0877|新员工试用期多久？|HR 政策库|员工手册 2026.pdf|生效|2.1s|2026-12-11 13:35',
-        ]
-      ),
-      searchPlaceholder: '搜索问题、会话 ID 或文档',
-      actions: ['导出报表'],
     },
   ]),
 

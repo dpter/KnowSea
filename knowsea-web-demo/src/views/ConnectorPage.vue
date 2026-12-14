@@ -8,7 +8,7 @@ const props = defineProps<{ mode: 'connectors' | 'sync' }>()
 
 const TITLES: Record<string, [string, string]> = {
   connectors: ['业务连接器', '配置一个外部来源，把其中的文件同步进知识库。目前支持服务器上的本地目录。'],
-  sync: ['同步任务', '每次同步扫描到的文件，以及新增、更新、未变化的数量。同步进来的文档会出现在任务中心，来源显示为「业务系统」。'],
+  sync: ['同步任务', '同步完成表示文件已扫描登记，入库结果请查看任务中心。新版发布前，旧版仍可检索。'],
 }
 
 const loading = ref(false)
@@ -138,7 +138,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
           <el-table-column label="文档数" width="80"><template #default="{ row }">{{ row.document_count }}</template></el-table-column>
           <el-table-column label="上次同步" width="160">
             <template #default="{ row }">{{ fmt(row.last_sync_at) }}
-              <el-tag v-if="row.last_sync_status" size="small" :type="row.last_sync_status === 'success' ? 'success' : 'danger'">{{ row.last_sync_status === 'success' ? '成功' : '失败' }}</el-tag>
+              <el-tag v-if="row.last_sync_status" size="small" :type="row.last_sync_status === 'success' ? 'success' : 'danger'">{{ row.last_sync_status === 'success' ? '登记完成' : '失败' }}</el-tag>
             </template>
           </el-table-column>
           <el-table-column label="状态" width="80">
@@ -169,7 +169,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
         <el-table :data="runs" size="small" border>
           <el-table-column label="连接器" min-width="150"><template #default="{ row }">{{ row.connector_name || row.connector_id }}</template></el-table-column>
           <el-table-column label="状态" width="90">
-            <template #default="{ row }"><el-tag size="small" :type="row.status === 'success' ? 'success' : row.status === 'failed' ? 'danger' : 'primary'">{{ ({ success: '成功', failed: '失败', running: '同步中' } as Record<string, string>)[row.status] || row.status }}</el-tag></template>
+            <template #default="{ row }"><el-tag size="small" :type="row.status === 'success' ? 'success' : row.status === 'failed' ? 'danger' : 'primary'">{{ ({ success: '登记完成', failed: '失败', running: '同步中' } as Record<string, string>)[row.status] || row.status }}</el-tag></template>
           </el-table-column>
           <el-table-column label="扫描" width="70"><template #default="{ row }">{{ row.scanned }}</template></el-table-column>
           <el-table-column label="新增" width="70"><template #default="{ row }">{{ row.created }}</template></el-table-column>

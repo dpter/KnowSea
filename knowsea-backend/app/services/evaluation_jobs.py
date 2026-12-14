@@ -16,6 +16,7 @@ from app.core.errors import BadRequestError
 from app.core.utils import new_id
 from app.db.base import SessionLocal
 from app.db.models import EvaluationCase, EvaluationRun, EvaluationSet, User
+from app.services import retrieval_config
 from app.services.evaluation import evaluate_cases
 
 logger = logging.getLogger("knowsea.evaluation_jobs")
@@ -40,9 +41,14 @@ def enqueue_evaluation(db: Session, eval_set: EvaluationSet, config: dict, reque
     count = _case_count(db, eval_set.id)
     if not count:
         raise BadRequestError("该评测集还没有题目，请先添加", "EVALUATION_SET_EMPTY")
+    # 在入队时冻结全部检索参数。跨库评测不借用某一个库的覆盖值。
+    kb_ids = eval_set.kb_ids or []
+    effective = retrieval_config.resolve(kb_ids[0] if len(kb_ids) == 1 else None, db,
+                                         depth=config.get("depth"), overrides=config)
+    snapshot = {key: effective[key] for key in ("depth", *retrieval_config.SEARCH_FIELDS)}
     run = EvaluationRun(
         id=new_id("run"), set_id=eval_set.id, requested_by=requested_by,
-        config_snapshot=config, status="queued", case_count=count, completed_cases=0,
+        config_snapshot=snapshot, status="queued", case_count=count, completed_cases=0,
     )
     db.add(run)
     db.flush()

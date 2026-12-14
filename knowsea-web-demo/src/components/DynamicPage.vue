@@ -125,7 +125,7 @@ const toneClass = (tone?: string) => `tone-${tone || 'info'}`
             <div class="stat-icon"><el-icon><component :is="iconMap[item.icon || 'DataBoard']" /></el-icon></div>
             <div class="stat-body">
               <div class="stat-label">{{ item.label }}</div>
-              <div class="stat-value">{{ item.value }}<small v-if="item.unit">{{ item.unit }}</small></div>
+              <div class="stat-value">{{ item.value }}<small v-if="item.unit && item.value !== '—'">{{ item.unit }}</small></div>
               <div v-if="item.trend" class="stat-trend">{{ item.trend }}</div>
             </div>
           </div>

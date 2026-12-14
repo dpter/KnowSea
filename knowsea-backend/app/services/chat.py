@@ -16,11 +16,12 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
 from app.core.config import settings
+from app.core.errors import BadRequestError
 from app.core.injection import detect, sanitize
 from app.core.logging_utils import safe_str
 from app.core.utils import Timer, new_id
@@ -73,12 +74,19 @@ def _loc(page_no: int | None, section_path: str | None) -> str:
     return " · ".join(parts) or "文档正文"
 
 
+def message_order(*, newest_first: bool = False):
+    """新消息按轮次和角色排序，旧记录按时间兼容；上下文取最近 N 条时完全反转。"""
+    keys = (func.coalesce(ChatMessage.turn_no, 0), ChatMessage.created_at,
+            case((ChatMessage.role == "user", 0), else_=1), ChatMessage.id)
+    return tuple(key.desc() if newest_first else key.asc() for key in keys)
+
+
 def _load_history(db: Session, session_id: str | None, limit: int = 6) -> list[dict[str, str]]:
     if not session_id:
         return []
     rows = (db.query(ChatMessage)
             .filter(ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.created_at.desc())
+            .order_by(*message_order(newest_first=True))
             .limit(limit).all())
     return [{"role": r.role, "content": r.content} for r in reversed(rows)]
 
@@ -114,6 +122,7 @@ def _build_context(chunks: list[RetrievedChunk]) -> tuple[str, list[RetrievedChu
 
 def _citation(chunk: RetrievedChunk) -> Citation:
     return Citation(
+        document_id=chunk.document_id,
         chunk_id=chunk.chunk_id,
         document_title=chunk.document_title,
         loc=_loc(chunk.page_no, chunk.section_path),
@@ -298,7 +307,7 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
         used = generation.used
         answer = generation.answer
         citations = _parse_citations(answer, used) if request.with_citations else []
-        if not citations and used and generation.model != "fallback-echo":
+        if request.with_citations and not citations and used and generation.model != "fallback-echo":
             # 模型没标注编号时，退回按检索顺序给出引用，保证可溯源
             citations = [_citation(c) for c in used[:3]]
 
@@ -339,10 +348,16 @@ def _persist(
         db.flush()
         session_id = session.id
 
-    db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user",
-                       content=request.question))
+    # 只在落库阶段锁定会话行；并发写入不会分配到同一轮。
+    db.execute(update(ChatSession).where(ChatSession.id == session_id)
+               .values(last_turn=ChatSession.last_turn + 1))
+    turn = db.scalar(select(ChatSession.last_turn).where(ChatSession.id == session_id))
+    kb_id = request.knowledge_base_ids[0] if len(request.knowledge_base_ids) == 1 else None
+    user_id, assistant_id = new_id("msg"), new_id("msg")
+    db.add(ChatMessage(id=user_id, session_id=session_id, role="user", turn_no=turn,
+                       kb_id=kb_id, content=request.question))
     db.add(ChatMessage(
-        id=new_id("msg"), session_id=session_id, role="assistant", content=answer,
+        id=assistant_id, session_id=session_id, role="assistant", turn_no=turn, kb_id=kb_id, content=answer,
         citations=[c.model_dump() for c in citations],
         model=model or settings.default_llm_model, token=token,
         latency_ms=timer.elapsed_ms, confidence=confidence,
@@ -352,6 +367,7 @@ def _persist(
     db.commit()
 
     return ChatResponse(
+        user_message_id=user_id, assistant_message_id=assistant_id,
         session_id=session_id,
         answer=answer,
         refused=refused,
@@ -367,16 +383,33 @@ def _persist(
 
 def create_feedback(db: Session, payload: FeedbackCreate) -> Feedback:
     """反馈只入库，不直接修改正式知识或索引（见规划文档第 5 章）。"""
+    question, answer, kb_id = payload.question, payload.answer, payload.kb_id
+    citations = []
+    if payload.message_id:
+        message = db.get(ChatMessage, payload.message_id)
+        if (not payload.session_id or not message or message.session_id != payload.session_id
+                or message.role != "assistant"):
+            raise BadRequestError("请选择当前会话中的助手回答", code="INVALID_FEEDBACK_MESSAGE")
+        answer, citations = message.content, message.citations or []
+        message.feedback = payload.feedback_type
+        if message.turn_no is not None:
+            kb_id = message.kb_id
+            question = db.scalar(select(ChatMessage.content).where(
+                ChatMessage.session_id == message.session_id, ChatMessage.turn_no == message.turn_no,
+                ChatMessage.role == "user")) or question
+        else:
+            kb_id = message.session.kb_id
     item = Feedback(
         id=new_id("fb"),
         source=payload.source,
-        question=payload.question,
-        answer=payload.answer,
+        message_id=payload.message_id,
+        question=question, answer=answer, citations=citations,
+        correction=(payload.correction or "").strip() or None,
         feedback_type=payload.feedback_type,
         issue_type=payload.issue_type,
         priority="高" if payload.feedback_type in ("miss", "dislike") else "中",
         status="pending",
-        kb_id=payload.kb_id,
+        kb_id=kb_id,
     )
     db.add(item)
     db.commit()

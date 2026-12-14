@@ -13,6 +13,7 @@ from app.core.logging_utils import bind_log_context, reset_log_context
 from app.core.utils import new_id
 from app.db.base import SessionLocal
 from app.db.models import Chunk, Document, IngestJob
+from app.db.publication import check_connector_target
 from app.import_process.main_graph import ImportRun, WorkflowError, build_import_graph
 from app.import_process.run_log import append_run_log, emit_run_log
 
@@ -22,6 +23,7 @@ logger = logging.getLogger("knowsea.ingest")
 def enqueue(db: Session, document: Document, operator: str | None, job: IngestJob | None = None) -> IngestJob:
     """Reserve one job per document; commit is the caller's responsibility."""
     db.flush()
+    check_connector_target(db, document)
     ident = job.id if job else new_id("job", 32)
     result = db.execute(update(Document).where(Document.id == document.id,
         Document.active_job_id.is_(None)).values(active_job_id=ident,

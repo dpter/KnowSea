@@ -10,6 +10,7 @@ _ADDITIONS = {
         "origin_uri": "VARCHAR(512)", "connector_id": "VARCHAR(64)",
     },
     "feedbacks": {
+        "message_id": "VARCHAR(64)", "correction": "TEXT",
         "resolution": "VARCHAR(1000)", "backflow_target": "VARCHAR(32)",
         "eval_case_id": "VARCHAR(64)", "handled_at": "DATETIME",
     },
@@ -21,7 +22,9 @@ _ADDITIONS = {
         "retrieval_note": "TEXT", "image_refs": "JSON",
         "edited_by": "VARCHAR(64)", "edited_at": "DATETIME", "quality_score": "FLOAT DEFAULT 0",
     },
+    "chat_sessions": {"last_turn": "INTEGER DEFAULT 0"},
     "chat_messages": {
+        "turn_no": "INTEGER", "kb_id": "VARCHAR(64)",
         "trace": "JSON", "refuse_reason": "VARCHAR(64)",
     },
     "model_instances": {"extra_params": "JSON"},

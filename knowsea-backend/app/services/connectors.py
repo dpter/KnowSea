@@ -2,7 +2,7 @@
 
 与手动上传共用同一套受管原件、去重和入库流程，区别只在来源：
   - 文档 source_type = "connector"，original path 记录在 origin_uri，用来识别"同一个文件"；
-  - 文件内容变化（哈希不同）时，旧文档置为停用并停止召回，新内容作为新文档入库；
+  - 文件内容变化（哈希不同）时，旧版继续服务，直到新版通过索引校验并完成发布；
   - 目录里已删除的文件不会自动下线（避免误删知识），需要时在文档管理里手动停用。
 """
 from __future__ import annotations
@@ -21,7 +21,8 @@ from app.core.config import BASE_DIR, settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.core.utils import new_id
 from app.db.base import SessionLocal
-from app.db.models import Connector, Document, KnowledgeBase, SyncRun
+from app.db.models import Connector, ConnectorSource, Document, KnowledgeBase, SyncRun
+from app.db.publication import connector_source_id
 from app.import_process.source import BUFFER_SIZE, stage_upload, supported_suffixes
 from app.services.ingest import enqueue, process_document
 
@@ -67,39 +68,59 @@ def _ingest_file(db: Session, connector: Connector, path: Path, counts: dict[str
     digest = _digest(path)
     kb_id = connector.kb_id
     origin = str(path)
-    previous = db.scalar(select(Document).where(
-        Document.kb_id == kb_id, Document.source_type == "connector", Document.origin_uri == origin,
-    ).order_by(Document.created_at.desc()).limit(1))
-    if previous is not None:
-        if previous.content_hash == digest:
-            counts["unchanged"] += 1
-            return None
-        if previous.active_job_id:
-            counts["unchanged"] += 1  # 上一版还在处理，等它结束再同步
-            return None
-    elif db.scalar(select(Document.id).where(Document.kb_id == kb_id, Document.managed_hash == digest).limit(1)):
-        counts["duplicates"] += 1
-        return None
-
-    document_id = new_id("doc", 32)
+    key = connector_source_id(kb_id, origin)
     staged = None
     committed = False
     try:
-        with path.open("rb") as stream:
-            staged, _, size = stage_upload(stream, path.name, document_id,
-                                           settings.max_upload_mb * BUFFER_SIZE)
-        document = Document(
-            id=document_id, kb_id=kb_id, title=path.name, source_type="connector", source_uri=str(staged),
-            origin_uri=origin, connector_id=connector.id, status="uploaded", department=connector.department,
-            security_level=connector.security_level, tags=list(connector.tags or []),
-            uploader=f"connector:{connector.name}", content_hash=digest, managed_hash=digest,
-            file_size=size, chunk_count=0,
-        )
-        db.add(document)
+        source = db.get(ConnectorSource, key, with_for_update=True, populate_existing=True)
+        versions = db.scalars(select(Document).where(
+            Document.kb_id == kb_id, Document.source_type == "connector", Document.origin_uri == origin,
+        ).with_for_update().execution_options(populate_existing=True)).all()
+        if any(d.active_job_id for d in versions):
+            counts["unchanged"] += 1  # 已有任务时不抢占，下一轮同步再比较
+            db.commit()
+            return None
+        document = next((d for d in versions if d.content_hash == digest), None)
+        if document is not None and document.status in ("ready", "deleted"):
+            # 来源退回当前可用版本时，也要撤销失败候选的重试资格。
+            if document.status == "ready":
+                if source is None:  # 升级前已发布的来源也要建立目标记录
+                    db.add(ConnectorSource(id=key, target_id=document.id))
+                else:
+                    source.target_id = document.id
+            counts["unchanged"] += 1
+            db.commit()
+            return None
+        if document is None:
+            if db.scalar(select(Document.id).where(Document.kb_id == kb_id, Document.managed_hash == digest)):
+                counts["duplicates"] += 1
+                db.commit()
+                return None
+            document_id = new_id("doc", 32)
+            with path.open("rb") as stream:
+                staged, actual, size = stage_upload(stream, path.name, document_id,
+                                                   settings.max_upload_mb * BUFFER_SIZE)
+            if actual != digest:
+                raise ValueError("同步期间源文件已变化")
+            document = Document(
+                id=document_id, kb_id=kb_id, title=path.name, source_type="connector", source_uri=str(staged),
+                origin_uri=origin, connector_id=connector.id, status="uploaded", department=connector.department,
+                security_level=connector.security_level, tags=list(connector.tags or []),
+                uploader=f"connector:{connector.name}", content_hash=digest, managed_hash=digest,
+                file_size=size, chunk_count=0,
+            )
+            db.add(document)
+        elif document.status == "inactive" and not any(d.status == "ready" for d in versions) and (
+                not source or source.target_id == document.id):
+            # 不因定时同步而重新启用人工停用的当前版本。
+            counts["unchanged"] += 1
+            db.commit()
+            return None
+        if source is None:
+            db.add(ConnectorSource(id=key, target_id=document.id))
+        else:
+            source.target_id = document.id
         job = enqueue(db, document, f"connector:{connector.name}")
-        if previous is not None:
-            # 旧版本停止召回；原件与切片保留，可在文档管理中查看
-            previous.status = "inactive"
         db.commit()
         committed = True
     except IntegrityError:
@@ -114,8 +135,8 @@ def _ingest_file(db: Session, connector: Connector, path: Path, counts: dict[str
             staged.unlink(missing_ok=True)
     if not committed:
         return None
-    counts["updated" if previous is not None else "created"] += 1
-    return job.id, document_id
+    counts["updated" if versions else "created"] += 1
+    return job.id, document.id
 
 
 def run_sync(connector_id: str, run_id: str) -> None:

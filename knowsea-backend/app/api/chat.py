@@ -10,7 +10,7 @@ from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import get_db
 from app.db.models import ChatMessage, ChatSession, Feedback
 from app.schemas.chat import ChatRequest, ChatResponse, FeedbackCreate
-from app.services.chat import chat, create_feedback
+from app.services.chat import chat, create_feedback, message_order
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -26,6 +26,8 @@ def completions(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
+    if payload.session_id:
+        _session(db, scope, payload.session_id)
     return chat(db, payload, access=scope)
 
 
@@ -38,7 +40,17 @@ def list_sessions(
     if not scope.is_admin:
         query = query.filter(ChatSession.user == scope.username)
     sessions = query.order_by(ChatSession.created_at.desc()).all()
-    return [{"id": s.id, "title": s.title, "user": s.user, "kb_id": s.kb_id} for s in sessions]
+    return [{"id": s.id, "title": s.title, "user": s.user, "kb_id": s.kb_id,
+             "created_at": s.created_at} for s in sessions]
+
+
+def _session(db: Session, scope: AccessScope, session_id: str) -> ChatSession:
+    session = db.get(ChatSession, session_id)
+    if not session:
+        raise NotFoundError("session", session_id)
+    if not _owns(scope, session):
+        raise ForbiddenError("无权访问该会话")
+    return session
 
 
 @router.get("/sessions/{session_id}/messages", summary="会话消息")
@@ -47,12 +59,9 @@ def list_messages(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
-    session = db.get(ChatSession, session_id)
-    if not session:
-        raise NotFoundError("session", session_id)
-    if not _owns(scope, session):
-        raise ForbiddenError("无权查看该会话")
-    msgs = db.query(ChatMessage).filter(ChatMessage.session_id == session_id).all()
+    session = _session(db, scope, session_id)
+    msgs = (db.query(ChatMessage).filter(ChatMessage.session_id == session_id)
+            .order_by(*message_order()).all())
     return [
         {
             "id": m.id, "role": m.role, "content": m.content,
@@ -60,7 +69,8 @@ def list_messages(
             "token": m.token, "latency_ms": m.latency_ms,
             "confidence": m.confidence, "trace": m.trace or [],
             "refuse_reason": m.refuse_reason,
-            "feedback": m.feedback,
+            "feedback": m.feedback, "created_at": m.created_at,
+            "kb_id": m.kb_id if m.turn_no is not None else session.kb_id,
         }
         for m in msgs
     ]
@@ -73,9 +83,7 @@ def submit_feedback(
     scope: AccessScope = Depends(current_scope),
 ):
     if payload.session_id:
-        session = db.get(ChatSession, payload.session_id)
-        if session and not _owns(scope, session):
-            raise ForbiddenError("无权对该会话提交反馈")
+        _session(db, scope, payload.session_id)
     item = create_feedback(db, payload)
     return {"id": item.id, "status": item.status, "priority": item.priority}
 

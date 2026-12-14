@@ -196,10 +196,10 @@ python -m unittest discover -s tests -v
 同步逻辑在 `app/services/connectors.py`：
 
 1. 扫描目录（可选包含子目录）下上传页支持的格式，跳过 Office 临时文件和隐藏文件；
-2. 按文件哈希判断：同一路径内容未变则跳过；内容变化则把旧文档置为停用（停止召回，原件与切片保留），
-   新内容作为新文档入库；库内已有相同内容则计为重复；
+2. 按知识库和来源路径识别版本。内容不变且已发布则跳过；同一来源的失败版本可再次入队，源文件恢复旧内容时可复用旧文档。其他来源已持有相同受管原件时计为重复；
 3. 文件复制进受管上传目录，文档 `source_type = "connector"`，`origin_uri` 记录源端路径，`connector_id` 记录来源连接器；
-4. 入队后逐个执行入库任务，任务中心里来源显示为"业务系统"。
+4. 同步记录的 `success` 仅表示扫描登记完成，注意检查拒绝数和任务中心的入库结果。处理中的来源不会被新一轮同步抢占，文件又有变更时需在任务结束后再次同步；
+5. 解析或索引失败时，当前已发布版本仍可检索。发布时校验 `connector_sources` 中的目标，在同一事务中启用新版、停用旧版并保留旧文档及其原件。直接重试已被替换的版本会返回 `409`，需要从源目录重新同步。
 
 限制：
 
@@ -207,17 +207,27 @@ python -m unittest discover -s tests -v
 - 来源目录是**服务器上**的路径，不是浏览器所在电脑的路径。可用 `CONNECTOR_ALLOWED_ROOTS`（逗号分隔）限制允许同步的根目录，留空不限制。
 - 同一连接器同时只运行一次同步；服务重启会把中断的同步记录标记为失败，可重新执行。
 
+## 会话与旧库升级
+
+升级前备份数据库，首次启动由单个后端进程执行 `init_db()`：先建缺失的表（含 `connector_sources`），再补齐
+`chat_sessions.last_turn`、`chat_messages.turn_no/kb_id`、`feedbacks.message_id/correction`。需具备建表、补列权限。
+旧消息不回填轮次，按原时间、角色和 ID 稳定排序，同一时间戳下的多轮历史无法完全还原；新问答按会话轮次追加。
+升级前已停用的文档不会自动重新发布。如旧版已下线且新版失败，先核对源文件再重新同步。已有纠错评测题请人工复核，不自动覆盖标准答案。
+
+`POST /chat/completions` 返回 `session_id`、`user_message_id`、`assistant_message_id`，引用附 `document_id`。
+`GET /chat/sessions/{session_id}/messages` 返回稳定的消息 ID、创建时间、反馈和本轮单库 ID；旧消息回退到会话的知识库。
+
 ## 反馈闭环
 
 反馈的提交与列表在 `app/api/chat.py`，处理接口在 `app/api/feedback.py`（写操作仅限管理员）：
 
+- `POST /chat/feedback`：对话反馈提交 `question`、`feedback_type`、`session_id`、`message_id`（助手消息 ID）。`correction` 单独存储纠正建议。关联新消息时由后端还原原问题、原回答、知识库和引用；未关联的旧客户端请求仍可记录反馈。
 - `GET /chat/feedback?status=pending,processing&issue_type=&priority=&kb_id=`：按条件筛选反馈。
 - `GET /chat/feedback/stats`：待处理、处理中、近 7 天已回流、高优先级数量，以及按判定类型和回流通道的分布。
 - `PATCH /chat/feedback/{id}`，请求体字段均可选：
   - `status`：`processing`（认领）/ `backflowed` / `ignored`；`issue_type`、`priority`、`resolution` 记录判定和处理说明。
-  - `backflow: "evalset"`：转为评测题目，需传 `set_id`；`expected_answer` 不传时，纠错类反馈沿用用户提交的纠正内容；
-    `expected_docs` 不传时取答案引用到的文档。生成的用例 ID 记在 `eval_case_id`。
-  - `backflow: "document"`：让答案引用到的文档（默认前 3 个）重新入库，返回 `started_jobs`；文档正在处理时跳过。
+  - `backflow: "evalset"`：需传 `set_id`。纠错类非拒答题必须填写复核后的 `expected_answer`，不会默认采用原回答或纠正建议。`expected_docs` 缺省取引用文档；`should_refuse=true` 时清空答案与期望文档。生成的用例 ID 记在 `eval_case_id`。
+  - `backflow: "document"`：让引用文档（默认前 3 个）重新入库，返回 `started_jobs`。优先使用稳定文档 ID，旧引用按切片反查。已停用、已删除、正在处理或被替换的文档跳过；无可执行任务时返回错误，反馈状态不变。
 
 回流后不会自动跑评测，需要到评测中心手动运行一次确认效果。
 
@@ -297,9 +307,12 @@ python -m unittest discover -s tests -v
 接口：`GET/PUT /retrieval/config`、`GET /retrieval/config/options`、
 `POST /retrieval/config/preview`（按草稿档位真实试搜，不调大模型）。
 
-**评测必须传 config_snapshot 才有效**：`POST /evaluation-sets/runs` 的
-`config_snapshot={"depth":"fast"}` 会被解析成实际检索参数（top_k/recall_depth/threshold/rerank），
-写入结果的 `config_snapshot.effective` 供历史对比。只存快照不生效的旧行为已修复。
+保存是完整替换：仅提交 `kb_id` 和 `depth` 即采用档位默认值。`top_k`、`recall_depth` 传 0 沿用预设，
+`threshold=0` 和 `rerank_enabled=false` 则是有效覆盖。旧记录中两项条数均为 0、重排为 true、阈值为 0 的组合按旧页面默认提交处理；如曾明确需要该组合，请重新保存一次。
+
+试搜与单库评测在未指定档位或档位与已保存配置相同时使用该库参数；选择不同档位时使用新档位预设。
+`POST /evaluation-sets/runs` 的 `config_snapshot` 可显式覆盖参数。未绑定库或跨库评测使用档位预设，不借用单库配置。
+提交时冻结档位及四个参数，完成后在 `config_snapshot.effective` 记录实际配置。检索配置页只自动匹配当前知识库专用的评测集。
 
 召回率按期望**文档**去重计算，同一文档多个切片命中不会重复加分（避免 Recall > 1）。
 

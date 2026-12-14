@@ -3,7 +3,7 @@ import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import DynamicPage from '@/components/DynamicPage.vue'
 import { getPageConfig } from '@/data/pages'
-import { hasBinding, hydratePageConfig } from '@/data/apiBindings'
+import { hasBinding, hydratePageConfig, overviewPath } from '@/data/apiBindings'
 import type { PageConfig } from '@/data/pageTypes'
 
 const route = useRoute()
@@ -11,33 +11,46 @@ const config = ref<PageConfig>(getPageConfig(route.path))
 const live = ref<boolean | undefined>(undefined)
 const loading = ref(false)
 
-watch(() => route.path, async (path) => {
+const retry = ref(0)
+const loadError = ref('')
+
+watch([() => route.path, retry], async ([path], _, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
   const base = getPageConfig(path)
   config.value = base
-  live.value = hasBinding(path) ? false : undefined
-  if (!hasBinding(path)) return
-
-  loading.value = true
+  loadError.value = ''
+  live.value = undefined
+  loading.value = hasBinding(path)
+  if (!loading.value) return
   try {
-    config.value = await hydratePageConfig(path, base)
+    const result = await hydratePageConfig(path, base)
+    if (stale) return
+    config.value = result
     live.value = true
   } catch (e) {
-    // 后端没启动 / 接口报错时静默回退到演示数据，页面依然可用
-    console.warn('[knowsea] 实时数据加载失败，已回退演示数据：', e)
-    config.value = base
-    live.value = false
+    if (stale) return
+    if (path === overviewPath) {
+      loadError.value = e instanceof Error ? e.message : '请稍后重试'
+    } else {
+      live.value = false
+    }
   } finally {
-    loading.value = false
+    if (!stale) loading.value = false
   }
 }, { immediate: true })
 </script>
 
 <template>
   <div>
-    <div v-if="live !== undefined" class="data-source-bar">
+    <div v-if="loading" class="data-source-bar">正在加载数据…</div>
+    <div v-else-if="loadError" class="data-source-bar" role="alert">
+      <span>看板数据加载失败：{{ loadError }}</span>
+      <el-button size="small" @click="retry++">重试</el-button>
+    </div>
+    <div v-else-if="live !== undefined" class="data-source-bar">
       <span :class="['source-dot', live ? 'online' : 'offline']"></span>
-      <span>{{ live ? '已连接后端 API · 当前表格为实时数据' : '后端未连接 · 当前为演示数据' }}</span>
-      <span v-if="loading" class="source-loading">加载中…</span>
+      <span>{{ live ? '已连接后端 API' : '接口加载失败 · 当前为演示数据' }}</span>
     </div>
     <DynamicPage :config="config" :live="live" />
   </div>

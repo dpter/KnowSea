@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.core.errors import ConflictError
 from app.core.utils import new_id
 from app.db.models import Chunk, Document, IngestJob
+from app.db.publication import retire_connector_versions
 from app.import_process.context import build_context_notes
 from app.import_process.run_log import LogLevel, append_run_log, emit_run_log
 from app.import_process.source import restore_source, supported_suffixes
@@ -306,6 +307,7 @@ class ImportRun:
         ))
         if updated.rowcount != state["chunk_count"]:
             raise WorkflowError("PUBLISH_INCOMPLETE", "待发布切片数量与预期不符")
+        retire_connector_versions(self.db, self.document)
         current = self.db.execute(update(Document).where(Document.id == self.document.id,
             Document.active_job_id == self.job.id).values(active_revision=self.revision,
             active_job_id=None, status="ready", chunk_count=state["chunk_count"]))

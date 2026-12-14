@@ -21,11 +21,16 @@ const draftDepth = ref<'fast' | 'standard' | 'deep'>('standard')
 const previewQuery = ref('工单超时如何升级处理？')
 const previewResult = ref<SearchResult | null>(null)
 const previewing = ref(false)
+let previewSeq = 0
+const saving = ref(false)
 const running = ref(false)
 
 const current = computed(() => configs.value.find(c => c.kb_id === kbId.value))
-const selectedOption = computed(() => options.value.find(o => o.depth === draftDepth.value))
-const evalSet = computed(() => sets.value.find(s => s.kb_ids?.includes(kbId.value)) || sets.value[0])
+const displayedOptions = computed(() => options.value.map(option =>
+  current.value?.depth === option.depth ? current.value : option))
+const selectedOption = computed(() => displayedOptions.value.find(o => o.depth === draftDepth.value))
+// 跨库评测不代表当前库的配置效果，只匹配当前库专用的评测集。
+const evalSet = computed(() => sets.value.find(s => s.kb_ids?.length === 1 && s.kb_ids[0] === kbId.value))
 const changed = computed(() => !!current.value && current.value.depth !== draftDepth.value)
 
 async function load() {
@@ -50,39 +55,55 @@ watch(() => evalSet.value?.id, async id => {
   catch (e: any) { ElMessage.error(`加载评测记录失败：${e?.message || '未知错误'}`) }
 }, { immediate: true })
 
+watch([kbId, draftDepth, previewQuery], () => {
+  ++previewSeq
+  previewing.value = false
+  previewResult.value = null
+}, { flush: 'sync' })
+
 function selectKb(id: string) {
   kbId.value = id
-  draftDepth.value = (current.value?.depth || 'standard') as any
-  previewResult.value = null
+  draftDepth.value = current.value?.depth || 'standard'
 }
 
 async function save() {
   if (!changed.value) { ElMessage.info('档位没有变化'); return }
-  await ElMessageBox.confirm(
-    `把「${current.value?.kb_name}」的检索策略切到「${selectedOption.value?.label}」？保存后立即可用。`,
-    '保存检索策略', { type: 'warning' },
-  )
+  if (saving.value) return
+  const payload = { kb_id: kbId.value, depth: draftDepth.value }
   try {
-    const saved = await retrievalApi.saveConfig({ kb_id: kbId.value, depth: draftDepth.value })
-    const i = configs.value.findIndex(c => c.kb_id === kbId.value)
+    await ElMessageBox.confirm(
+      `把「${current.value?.kb_name}」的检索策略切到「${selectedOption.value?.label}」？保存后立即可用。`,
+      '保存检索策略', { type: 'warning' },
+    )
+  } catch { return }
+  saving.value = true
+  try {
+    const saved = await retrievalApi.saveConfig(payload)
+    const i = configs.value.findIndex(c => c.kb_id === saved.kb_id)
     if (i >= 0) configs.value[i] = saved
-    ElMessage.success('已保存，立即生效')
+    ElMessage.success(`「${saved.kb_name}」已保存，立即生效`)
   } catch (e: any) {
     ElMessage.error(e?.message || '保存失败')
+  } finally {
+    saving.value = false
   }
 }
 
 async function preview() {
+  if (!kbId.value || previewing.value) return
   if (!previewQuery.value.trim()) { ElMessage.warning('请输入试搜问题'); return }
+  const seq = ++previewSeq
   previewing.value = true
+  previewResult.value = null
   try {
-    previewResult.value = await retrievalApi.preview({
+    const result = await retrievalApi.preview({
       kb_id: kbId.value, query: previewQuery.value, depth: draftDepth.value,
     })
+    if (seq === previewSeq) previewResult.value = result
   } catch (e: any) {
-    ElMessage.error(e?.message || '试搜失败')
+    if (seq === previewSeq) ElMessage.error(e?.message || '试搜失败')
   } finally {
-    previewing.value = false
+    if (seq === previewSeq) previewing.value = false
   }
 }
 
@@ -140,8 +161,8 @@ onMounted(load)
     <el-card class="section-card" shadow="never">
       <template #header><span class="section-title">检索深度</span></template>
       <div class="depth-grid">
-        <div v-for="o in options" :key="o.depth" class="depth-card"
-          :class="{ active: draftDepth === o.depth }" @click="draftDepth = o.depth as any">
+        <div v-for="o in displayedOptions" :key="o.depth" class="depth-card"
+          :class="{ active: draftDepth === o.depth }" @click="draftDepth = o.depth">
           <div class="depth-head">
             <span class="depth-name">{{ o.label }}</span>
             <el-tag v-if="current?.depth === o.depth" size="small" type="success" effect="light">当前</el-tag>
@@ -149,13 +170,14 @@ onMounted(load)
           <p class="depth-desc">{{ o.description }}</p>
           <div class="depth-params">
             <span>返回 {{ o.top_k }} 条</span><span>召回 {{ o.recall_depth }} 条</span>
-            <span>{{ o.rerank_enabled ? '重排开' : '重排关' }}</span>
+            <span>{{ o.rerank_enabled ? '重排开' : '重排关' }}</span><span>阈值 {{ o.threshold }}</span>
           </div>
         </div>
       </div>
       <div class="save-row">
-        <el-button type="primary" :disabled="!changed" @click="save">保存并生效</el-button>
-        <span v-if="changed" class="warn">有未保存的变更</span>
+        <el-button v-if="isAdmin" type="primary" :disabled="!changed" :loading="saving" @click="save">保存并生效</el-button>
+        <span v-if="!isAdmin" class="muted">可试搜不同档位，保存配置需要管理员权限</span>
+        <span v-else-if="changed" class="warn">有未保存的变更</span>
         <span v-else class="muted">与当前配置一致</span>
       </div>
     </el-card>
@@ -169,7 +191,7 @@ onMounted(load)
       </template>
       <div class="preview-input">
         <el-input v-model="previewQuery" placeholder="输入一个问题看检索命中" @keyup.enter="preview" />
-        <el-button type="primary" :loading="previewing" @click="preview">试搜</el-button>
+        <el-button type="primary" :disabled="!current" :loading="previewing" @click="preview">试搜</el-button>
       </div>
       <template v-if="previewResult">
         <div class="preview-meta">
@@ -198,6 +220,7 @@ onMounted(load)
           <span class="section-title">评测验证</span>
           <div class="card-actions">
             <span class="muted" v-if="evalSet">当前评测集：{{ evalSet.name }}</span>
+            <span v-else class="muted">请先在评测中心创建只关联当前知识库的评测集</span>
             <el-button size="small" type="primary" :loading="running" :disabled="!evalSet || hasPendingRun" @click="runEval">用「{{ selectedOption?.label }}」档跑评测</el-button>
           </div>
         </div>
@@ -232,7 +255,7 @@ onMounted(load)
           <template #default="{ row }">{{ row.case_count }}</template>
         </el-table-column>
       </el-table>
-      <div v-if="!runs.length" class="empty">还没有评测结果。点右上角按钮跑一次，之后每次改档位都能对比指标。</div>
+      <div v-if="evalSet && !runs.length" class="empty">还没有评测结果。点右上角按钮跑一次，之后每次改档位都能对比指标。</div>
     </el-card>
   </div>
 </template>

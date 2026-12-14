@@ -58,7 +58,8 @@ function open(row: FeedbackDetail) {
   Object.assign(dialog, {
     visible: true, row, issue_type: row.issue_type || '', priority: row.priority,
     action: row.feedback_type === 'correct' || row.feedback_type === 'miss' ? 'evalset' : 'manual',
-    set_id: sets.value[0]?.id || '', expected_answer: '', should_refuse: false, resolution: row.resolution || '',
+    set_id: sets.value.find(s => s.kb_ids.length === 1 && s.kb_ids[0] === row.kb_id)?.id || '',
+    expected_answer: '', should_refuse: false, resolution: row.resolution || '',
   })
 }
 
@@ -70,7 +71,11 @@ async function save() {
   }
   if (dialog.action === 'evalset') {
     if (!dialog.set_id) { ElMessage.warning('请选择目标评测集'); return }
-    Object.assign(body, { backflow: 'evalset', set_id: dialog.set_id, expected_answer: dialog.expected_answer || undefined, should_refuse: dialog.should_refuse })
+    const expected = dialog.should_refuse ? undefined : dialog.expected_answer.trim() || undefined
+    if (row.feedback_type === 'correct' && !dialog.should_refuse && !expected) {
+      ElMessage.warning('请先确认并填写正确答案'); return
+    }
+    Object.assign(body, { backflow: 'evalset', set_id: dialog.set_id, expected_answer: expected, should_refuse: dialog.should_refuse })
   } else if (dialog.action === 'document') {
     body.backflow = 'document'
   } else if (dialog.action === 'ignore') {
@@ -204,6 +209,8 @@ onMounted(load)
       <template v-if="dialog.row">
         <p class="quote">{{ dialog.row.question }}</p>
         <p v-if="dialog.row.answer" class="answer">原答案：{{ dialog.row.answer.slice(0, 200) }}</p>
+        <p v-if="dialog.row.correction" class="answer">用户纠正建议：{{ dialog.row.correction }}</p>
+        <p v-if="dialog.row.citations.length" class="hint">引用：{{ dialog.row.citations.map(c => c.document_title || c.doc || c.chunk_id).join('、') }}</p>
         <el-form label-width="88px" label-position="left">
           <el-form-item label="问题判定">
             <el-select v-model="dialog.issue_type" placeholder="选择问题类型" style="width: 100%">
@@ -216,7 +223,7 @@ onMounted(load)
           <el-form-item label="回流动作">
             <el-radio-group v-model="dialog.action" class="actions">
               <el-radio value="evalset">转为评测题目</el-radio>
-              <el-radio value="document">重新入库引用的文档</el-radio>
+              <el-radio value="document" :disabled="!dialog.row.citations.length">重新入库引用的文档</el-radio>
               <el-radio value="manual">线下已处理，仅记录</el-radio>
               <el-radio value="ignore">忽略</el-radio>
             </el-radio-group>
@@ -227,8 +234,8 @@ onMounted(load)
                 <el-option v-for="s in sets" :key="s.id" :label="s.name" :value="s.id" />
               </el-select>
             </el-form-item>
-            <el-form-item label="正确答案">
-              <el-input v-model="dialog.expected_answer" type="textarea" :rows="2" :placeholder="dialog.row.feedback_type === 'correct' ? '留空则使用用户提交的纠正内容' : '可留空'" />
+            <el-form-item v-if="!dialog.should_refuse" label="正确答案" :required="dialog.row.feedback_type === 'correct'">
+              <el-input v-model="dialog.expected_answer" type="textarea" maxlength="4000" :rows="2" :placeholder="dialog.row.feedback_type === 'correct' ? '请核实后填写，不会自动采用原答案' : '可留空'" />
             </el-form-item>
             <el-form-item label="应拒答"><el-switch v-model="dialog.should_refuse" /><span class="hint">资料补齐之前，正确做法是拒答</span></el-form-item>
           </template>

@@ -282,6 +282,7 @@ export interface SearchResult {
 }
 
 export interface Citation {
+  document_id: string
   chunk_id: string
   document_title: string
   loc: string
@@ -297,6 +298,8 @@ export interface TraceStep {
 }
 
 export interface ChatResult {
+  user_message_id: string
+  assistant_message_id: string
   session_id: string
   answer: string
   refused: boolean
@@ -391,6 +394,8 @@ export interface EvalRunDetail extends EvalRunItem {
 }
 
 export interface FeedbackDetail {
+  message_id?: string | null
+  correction?: string | null
   id: string
   source: string
   question: string

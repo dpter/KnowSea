@@ -2,6 +2,7 @@
 import io
 import os
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -15,18 +16,23 @@ from docx import Document as Docx
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pptx import Presentation
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.core.errors import BadRequestError, ConflictError
 from app.db.base import Base, get_db
-from app.db.models import Chunk, Connector, Document, EvaluationCase, EvaluationSet, Feedback, IngestJob, \
-    KnowledgeBase, SyncRun
+from app.db.ingest_schema import upgrade_ingest_schema
+from app.db.models import (
+    ChatMessage, ChatSession, Chunk, Connector, Document, EvaluationCase, EvaluationSet,
+    Feedback, IngestJob, KnowledgeBase, RetrievalConfig, SyncRun,
+)
 from app.import_process.source import supported_suffixes
 from app.integrations.parsers.office import OfficeParser
 from app.main import app
-from app.services import connectors
+from app.services import connectors, evaluation_jobs, retrieval_config
+from app.services.query_understanding import QueryPlan
+from app.schemas.retrieval import SearchResponse
 from app.services.ingest import process_document
 
 PREFIX = "/api/v1"
@@ -152,6 +158,129 @@ class OfficeIngestTests(Fixture):
         self.assertTrue({".docx", ".xlsx", ".pptx"} <= set(response.json()["extensions"]))
 
 
+class WorkbenchTests(Fixture):
+    def test_missing_metrics_zero_and_daily_cutoff(self):
+        clock = self.enterContext(patch("app.api.workbench.datetime"))
+        clock.now.return_value = datetime(2026, 12, 14, 1, tzinfo=timezone.utc)
+        url = f"{PREFIX}/workbench/overview"
+        empty = self.client.get(url).json()
+        self.assertEqual(empty["data"]["今日问答量"], 0)
+        for key in ("平均置信度", "平均响应时延", "问答满意度", "今日模型成本"):
+            self.assertIsNone(empty["data"][key])
+        self.assertNotIn("检索命中率", empty["data"])
+        self.assertEqual([d["count"] for d in empty["daily_qa"]], [0] * 7)
+        with self.sessions.begin() as db:
+            db.add(ChatSession(id="session"))
+            for idx, stamp in enumerate(["2026-12-07 15:59:59", "2026-12-13 15:59:59", "2026-12-13 16:00:00"]):
+                db.add(ChatMessage(id=str(idx), session_id="session", role="assistant", content="回答",
+                                   created_at=datetime.fromisoformat(stamp), confidence=0.8, latency_ms=0))
+            db.add(ChatMessage(id="u", session_id="session", role="user", content="提问",
+                               created_at=datetime(2026, 12, 14), latency_ms=1000))
+            db.add(Feedback(id="fb", question="提问", feedback_type="dislike"))
+        body = self.client.get(url).json()
+        self.assertEqual([d["count"] for d in body["daily_qa"]], [0, 0, 0, 0, 0, 1, 1])
+        self.assertEqual(body["daily_qa"][-1], {"date": "2026-12-14", "count": 1})
+        data = body["data"]
+        self.assertEqual((data["今日问答量"], data["平均置信度"], data["平均响应时延"], data["问答满意度"]),
+                         (1, 80, 0, 0))
+
+
+class ConfigFlowTests(Fixture):
+    def test_saved_config_agrees_with_preview_chat_and_queued_evaluation(self):
+        with self.sessions.begin() as db:
+            db.add(EvaluationCase(id="example", set_id="set", question="题目"))
+        search = self.enterContext(patch("app.services.retrieval.retriever.search",
+            return_value=SearchResponse(query="问题", mode="hybrid", total=0, chunks=[], took_ms=1)))
+        self.enterContext(patch("app.services.chat.understand", return_value=QueryPlan("问题", "问题")))
+        url = f"{PREFIX}/retrieval/config"
+        for depth, overrides in [
+            ("fast", {}), ("fast", {"rerank_enabled": True, "threshold": 0.2}),
+            ("deep", {}), ("deep", {"threshold": 0, "rerank_enabled": False, "top_k": 6}),
+            ("standard", {}), ("standard", {"rerank_enabled": False, "recall_depth": 30}),
+        ]:
+            saved = self.client.put(url, json={"kb_id": "kb", "depth": depth, **overrides}).json()
+            expected = {**retrieval_config.DEPTH_PRESETS[depth], **overrides}
+            self.assertEqual(saved, {"kb_id": "kb", "kb_name": "制度库", "configured": True,
+                                     "depth": depth, **expected})
+            self.assertEqual(self.client.get(url).json(), [saved])
+            self.client.post(url + "/preview", json={"kb_id": "kb", "depth": depth, "query": "问题"}).raise_for_status()
+            preview = search.call_args.args[1]
+            self.client.post(f"{PREFIX}/chat/completions", json={"knowledge_base_ids": ["kb"],
+                                                               "question": "问题"}).raise_for_status()
+            chat_request = search.call_args.args[1]
+            snapshot = self.client.post(f"{PREFIX}/evaluation-sets/runs", json={"set_id": "set",
+                                        "config_snapshot": {"depth": depth}}).json()["config_snapshot"]
+            for key in ("top_k", "recall_depth", "threshold", "rerank_enabled"):
+                self.assertEqual((getattr(preview, key), getattr(chat_request, key), snapshot[key]),
+                                 (expected[key],) * 3)
+
+    def test_legacy_fast_draft_and_frozen_evaluation(self):
+        with self.sessions.begin() as db:
+            db.add(RetrievalConfig(id="old", kb_id="kb", depth="fast"))
+            db.add(EvaluationCase(id="case", set_id="set", question="问题"))
+        url = f"{PREFIX}/retrieval/config"
+        self.assertFalse(self.client.get(url).json()[0]["rerank_enabled"])
+        self.enterContext(patch.object(evaluation_jobs, "SessionLocal", self.sessions))
+        self.enterContext(patch("app.services.evaluation.llm_available", return_value=False))
+        search = self.enterContext(patch("app.services.retrieval.retriever.search",
+            return_value=SearchResponse(query="问题", mode="hybrid", total=0, chunks=[], took_ms=1)))
+        self.client.put(url, json={"kb_id": "kb", "depth": "deep", "top_k": 7, "threshold": 0}).raise_for_status()
+        self.client.post(url + "/preview", json={"kb_id": "kb", "depth": "fast", "query": "问题"}).raise_for_status()
+        preview = search.call_args.args[1]
+        self.assertEqual((preview.top_k, preview.recall_depth, preview.rerank_enabled), (5, 12, False))
+        runs = f"{PREFIX}/evaluation-sets/runs"
+        queued = self.client.post(runs, json={"set_id": "set", "config_snapshot": {"rerank_enabled": False}}).json()
+        self.client.put(url, json={"kb_id": "kb", "depth": "standard"}).raise_for_status()
+        self.assertEqual(evaluation_jobs._claim_next(), queued["id"])
+        evaluation_jobs._execute(queued["id"], threading.Event())
+        result = self.client.get(f"{runs}/{queued['id']}/status").json()
+        self.assertEqual(result["status"], "completed")
+        effective = result["config_snapshot"]["effective"]
+        self.assertEqual(effective, {"depth": "deep", **retrieval_config.DEPTH_PRESETS["deep"],
+                                     "top_k": 7, "threshold": 0, "rerank_enabled": False})
+        self.assertEqual(search.call_count, 2)
+        for key in retrieval_config.SEARCH_FIELDS:
+            self.assertEqual(getattr(search.call_args.args[1], key), effective[key])
+
+    def test_list_queries_are_constant(self):
+        with self.sessions.begin() as db:
+            db.add_all(KnowledgeBase(id=f"kb{i}", name=f"KB{i}") for i in range(99))
+        queries = []
+        event.listen(self.engine, "before_cursor_execute", lambda c, p, sql, *args: queries.append(sql))
+        self.assertEqual(len(self.client.get(f"{PREFIX}/retrieval/config").json()), 100)
+        self.assertEqual(sum(sql.startswith("SELECT") for sql in queries), 1)
+
+
+class HistoryUpgradeTests(Fixture):
+    def test_upgrade_preserves_messages_allows_new_turn_and_feedback(self):
+        with self.sessions.begin() as db:
+            db.add(ChatSession(id="history", kb_id="kb"))
+            db.add_all([ChatMessage(id="z", session_id="history", role="user", content="历史问题"),
+                        ChatMessage(id="a", session_id="history", role="assistant", content="历史回答")])
+        with self.engine.begin() as db:
+            for table, column in [("chat_sessions", "last_turn"), ("chat_messages", "turn_no"),
+                                  ("chat_messages", "kb_id"), ("feedbacks", "message_id"), ("feedbacks", "correction")]:
+                db.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
+            db.exec_driver_sql("UPDATE chat_messages SET created_at='2025-01-01 00:00:00'")
+        upgrade_ingest_schema(self.engine)
+        upgrade_ingest_schema(self.engine)
+        base = f"{PREFIX}/chat"
+        plan = self.enterContext(patch("app.services.chat.understand", return_value=QueryPlan("追问", "追问")))
+        self.enterContext(patch("app.services.retrieval.retriever.search",
+            return_value=SearchResponse(query="追问", mode="hybrid", total=0, chunks=[], took_ms=1)))
+        reply = self.client.post(base + "/completions", json={"question": "追问", "session_id": "history"}).json()
+        self.assertEqual([m["content"] for m in plan.call_args.args[1]], ["历史问题", "历史回答"])
+        history = self.client.get(base + "/sessions/history/messages").json()
+        self.assertEqual([m["id"] for m in history], ["z", "a", reply["user_message_id"], reply["assistant_message_id"]])
+        self.assertEqual([m["kb_id"] for m in history], ["kb", "kb", None, None])
+        res = self.client.post(base + "/feedback", json={"session_id": "history", "message_id": "a",
+                               "question": "历史问题", "feedback_type": "correct", "correction": "修正"})
+        self.assertEqual(res.status_code, 201, res.text)
+        with self.sessions() as db:
+            fb = db.get(Feedback, res.json()["id"])
+            self.assertEqual((fb.answer, fb.correction, fb.kb_id), ("历史回答", "修正", "kb"))
+
+
 class FeedbackFlowTests(Fixture):
     def setUp(self):
         super().setUp()
@@ -174,7 +303,8 @@ class FeedbackFlowTests(Fixture):
 
     def test_correct_feedback_becomes_an_evaluation_case(self):
         response = self.client.patch(f"{PREFIX}/chat/feedback/fb-wrong", json={
-            "issue_type": "资料过期", "backflow": "evalset", "set_id": "set", "resolution": "已确认应为 500 元"})
+            "issue_type": "资料过期", "backflow": "evalset", "set_id": "set", "resolution": "已确认应为 500 元",
+            "expected_answer": "是 500 元。"})
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual((body["status"], body["backflow_target"]), ("backflowed", "evalset"))
@@ -182,12 +312,74 @@ class FeedbackFlowTests(Fixture):
         with self.sessions() as db:
             case = db.get(EvaluationCase, body["eval_case_id"])
             self.assertEqual(case.question, "差旅住宿标准是多少？")
-            # 纠错类反馈没有另填正确答案时，沿用用户提交的纠正内容
-            self.assertEqual(case.expected_answer, "是 300 元。")
+            self.assertEqual(case.expected_answer, "是 500 元。")
             self.assertEqual(case.expected_docs, ["doc"])
             self.assertEqual(case.tags, ["来自反馈", "correct", "资料过期"])
             listed = self.client.get(f"{PREFIX}/chat/feedback", params={"status": "backflowed"}).json()
         self.assertEqual([f["id"] for f in listed], ["fb-wrong"])
+
+    def test_correction_needs_confirmed_answer_unless_refusal(self):
+        path = f"{PREFIX}/chat/feedback/fb-wrong"
+        payload = {"backflow": "evalset", "set_id": "set"}
+        for blank in (None, "  "):
+            r = self.client.patch(path, json={**payload, "expected_answer": blank})
+            self.assertEqual(r.status_code, 400)
+        r = self.client.patch(path, json={**payload, "should_refuse": True})
+        self.assertEqual(r.status_code, 200)
+        with self.sessions() as db:
+            case = db.get(EvaluationCase, r.json()["eval_case_id"])
+            self.assertIsNone(case.expected_answer)
+            self.assertEqual(case.expected_docs, [])
+
+    def test_conversation_to_feedback_and_backflow(self):
+        self.enterContext(patch.multiple(settings, vector_store="keyword", min_confidence=0.0,
+                                         retrieval_min_quality=0.0))
+        self.enterContext(patch("app.services.ingest.SessionLocal", self.sessions))
+        self.enterContext(patch("app.services.retrieval.rerank_docs", side_effect=lambda q, rows: (rows, False)))
+        self.enterContext(patch("app.services.chat.llm_available", return_value=True))
+        model = self.enterContext(patch("app.services.chat.resolve")).return_value
+        model.model = "test"
+        self.enterContext(patch("app.services.chat.complete_with_info", return_value=("300 元[1]", model, 1)))
+        understand = self.enterContext(patch("app.services.chat.understand", side_effect=lambda q, h: QueryPlan(q, q)))
+        base = f"{PREFIX}/chat"
+        question = "住宿标准是多少？"
+        body = {"question": question, "knowledge_base_ids": ["kb"]}
+        first = self.client.post(base + "/completions", json=body).json()
+        sid = first["session_id"]
+        second = self.client.post(base + "/completions", json={**body, "session_id": sid,
+                                 "question": "住宿标准有例外吗？", "with_citations": False}).json()
+        self.assertEqual(second["citations"], [])
+        self.assertEqual([m["role"] for m in understand.call_args.args[1]], ["user", "assistant"])
+        path = f"{base}/sessions/{sid}/messages"
+        messages = self.client.get(path).json()
+        self.assertEqual([m["id"] for m in messages], [turn[k] for turn in (first, second)
+                         for k in ("user_message_id", "assistant_message_id")])
+        self.assertTrue(all(m["created_at"] for m in messages))
+        payload = {"question": question, "session_id": sid, "message_id": first["assistant_message_id"],
+                   "feedback_type": "correct", "correction": "500 元"}
+        invalid = self.client.post(base + "/feedback", json={**payload, "message_id": first["user_message_id"]})
+        self.assertEqual(invalid.status_code, 400)
+        res = self.client.post(base + "/feedback", json=payload)
+        self.assertEqual(res.status_code, 201, res.text)
+        fid = res.json()["id"]
+        with self.sessions.begin() as db:
+            row = db.get(Feedback, fid)
+            self.assertEqual((row.answer, row.correction, row.message_id), ("300 元[1]", "500 元", messages[1]["id"]))
+            self.assertEqual(row.citations[0]["document_id"], "doc")
+            db.delete(db.get(Chunk, "c1"))  # 切片重建后也能按文档回流
+        self.assertEqual(self.client.get(path).json()[1]["feedback"], "correct")
+        # 另一条纠错转成评测题：以服务器原问题、原引用和复核人明确确认的答案为准。
+        another = self.client.post(base + "/feedback", json={**payload, "question": "错误问题", "answer": "错误文本"})
+        case_res = self.client.patch(f"{base}/feedback/{another.json()['id']}", json={
+            "backflow": "evalset", "set_id": "set", "expected_answer": "核定为 500 元"})
+        self.assertEqual(case_res.status_code, 200, case_res.text)
+        with self.sessions() as db:
+            case = db.get(EvaluationCase, case_res.json()["eval_case_id"])
+            self.assertEqual((case.question, case.expected_answer, case.expected_docs),
+                             (question, "核定为 500 元", ["doc"]))
+        res = self.client.patch(f"{base}/feedback/{fid}", json={"backflow": "document"})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["started_jobs"][0]["document_id"], "doc")
 
     def test_feedback_can_be_sent_back_to_reingest_cited_documents(self):
         # 后台任务会在响应后执行；这份文档没有受管原件，任务会在校验原件时失败
@@ -206,6 +398,15 @@ class FeedbackFlowTests(Fixture):
         response = self.client.patch(f"{PREFIX}/chat/feedback/fb-miss", json={"backflow": "document"})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "NO_CITED_DOCUMENT")
+
+    def test_busy_document_does_not_mark_feedback_as_backflowed(self):
+        with self.sessions.begin() as db:
+            db.get(Document, "doc").active_job_id = "busy"
+        response = self.client.patch(f"{PREFIX}/chat/feedback/fb-open", json={"backflow": "document"})
+        self.assertEqual(response.status_code, 409)
+        with self.sessions() as db:
+            feedback = db.get(Feedback, "fb-open")
+            self.assertEqual((feedback.status, feedback.backflow_target), ("pending", None))
 
     def test_claim_and_ignore(self):
         claimed = self.client.patch(f"{PREFIX}/chat/feedback/fb-open", json={"status": "processing"})
@@ -291,7 +492,58 @@ class ConnectorTests(Fixture):
         with self.sessions() as db:
             versions = db.scalars(select(Document).where(
                 Document.connector_id == connector_id, Document.title == "a.md")).all()
-        self.assertEqual(sorted(d.status for d in versions), ["inactive", "reprocessing"])  # 旧版停用，新版排队入库
+        self.assertEqual(sorted(d.status for d in versions), ["ready", "reprocessing"])  # 发布前旧版仍可用
+
+    def test_switch_only_on_success_and_can_restore_original_content(self):
+        from app.db.publication import published_chunk
+        self.enterContext(patch("app.services.ingest.SessionLocal", self.sessions))
+        self.enterContext(patch.multiple(settings, minio_endpoint="", context_enrichment_enabled=False))
+        cid = self.create(recursive=False).json()["id"]
+        path = self.source / "a.md"
+        original = path.read_bytes()
+
+        def run_pending():
+            with self.sessions() as db:
+                doc = db.scalars(select(Document).where(Document.active_job_id.isnot(None))).one()
+            process_document(doc.active_job_id, doc.id)
+            return doc.id
+
+        def published():
+            with self.sessions() as db:
+                return set(db.scalars(select(Chunk.document_id).join(Document).where(published_chunk())))
+
+        self.sync(cid)
+        first = run_pending()
+        path.write_bytes(b"\xff\xfe")
+        self.sync(cid)
+        self.assertEqual(published(), {first})
+        broken = run_pending()
+        self.assertEqual(published(), {first})
+        self.sync(cid)
+        self.assertEqual(run_pending(), broken)
+        path.write_bytes(original)
+        self.assertEqual(self.sync(cid).unchanged, 1)
+        self.assertEqual(self.client.post(f"{PREFIX}/documents/{broken}/retry").status_code, 409)
+        self.assertEqual(published(), {first})
+        path.write_text("修订后的条款。", encoding="utf-8")
+        self.sync(cid)
+        self.assertEqual(published(), {first})
+        # 索引核对失败也不能让上一版下线；重试同一份文件后再切换。
+        with patch("app.import_process.main_graph.ImportRun.index", lambda self, state: {"indexed": 0}):
+            failed_index = run_pending()
+        self.assertEqual(published(), {first})
+        self.sync(cid)
+        second = run_pending()
+        self.assertEqual(failed_index, second)
+        self.assertEqual(published(), {second})
+        stale = self.client.post(f"{PREFIX}/documents/{broken}/retry")
+        self.assertEqual(stale.status_code, 409)
+        path.write_bytes(original)
+        self.sync(cid)
+        self.assertEqual(published(), {second})
+        self.assertEqual(run_pending(), first)
+        self.assertEqual(published(), {first})
+        self.assertEqual(self.sync(cid).unchanged, 1)
 
     def test_identical_content_under_two_paths_counts_as_duplicate(self):
         connector_id = self.create(recursive=False).json()["id"]

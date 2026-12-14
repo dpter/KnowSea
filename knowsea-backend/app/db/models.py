@@ -178,6 +178,7 @@ class ChatSession(TimestampMixin, Base):
     user: Mapped[str] = mapped_column(String(64), default="admin", comment="提问用户")
     kb_id: Mapped[Optional[str]] = mapped_column(String(64), comment="路由知识库ID，空表示自动路由")
 
+    last_turn: Mapped[int] = mapped_column(Integer, default=0, comment="原子分配会话轮次")
     messages: Mapped[list["ChatMessage"]] = relationship(back_populates="session")
 
 
@@ -191,6 +192,8 @@ class ChatMessage(TimestampMixin, Base):
     session_id: Mapped[str] = mapped_column(
         ForeignKey("chat_sessions.id"), index=True, comment="所属会话ID"
     )
+    turn_no: Mapped[Optional[int]] = mapped_column(Integer, comment="同一轮问答共用序号；历史记录为空")
+    kb_id: Mapped[Optional[str]] = mapped_column(String(64), comment="本轮问答选择的知识库")
     role: Mapped[str] = mapped_column(String(16), comment="角色：user用户/assistant助手")
     content: Mapped[str] = mapped_column(Text, comment="消息正文")
     citations: Mapped[list] = mapped_column(JSON, default=list, comment="溯源引用数组：文档名/页码/切片/分数")
@@ -214,6 +217,8 @@ class Feedback(TimestampMixin, Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="反馈ID")
     source: Mapped[str] = mapped_column(String(32), default="chat", comment="来源：chat对话/workflow业务嵌入/api")
     question: Mapped[str] = mapped_column(Text, comment="原始问题")
+    message_id: Mapped[Optional[str]] = mapped_column(String(64), comment="原始助手消息 ID")
+    correction: Mapped[Optional[str]] = mapped_column(Text, comment="用户建议的纠正内容，非标准答案")
     answer: Mapped[Optional[str]] = mapped_column(Text, comment="原答案，便于复核对照")
     citations: Mapped[list] = mapped_column(JSON, default=list, comment="原答案的溯源引用，JSON数组")
     feedback_type: Mapped[str] = mapped_column(String(32), comment="反馈类型：like/dislike/correct/miss")
@@ -303,6 +308,16 @@ class Connector(TimestampMixin, Base):
     last_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="上次同步开始时间")
     last_sync_status: Mapped[Optional[str]] = mapped_column(String(20), comment="上次同步结果：success/failed")
     created_by: Mapped[Optional[str]] = mapped_column(String(64), comment="创建人")
+
+
+class ConnectorSource(Base):
+    """每个库内来源路径，记录最近一次同步选中的版本；旧版可继续服务到发布成功。"""
+
+    __tablename__ = "connector_sources"
+    __table_args__ = TABLE_OPTIONS
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="知识库与来源路径的 SHA-256")
+    target_id: Mapped[str] = mapped_column(String(64), comment="本次同步确认的文档 ID")
 
 
 class SyncRun(TimestampMixin, Base):

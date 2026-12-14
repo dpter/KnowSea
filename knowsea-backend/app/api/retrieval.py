@@ -1,12 +1,17 @@
 """纯检索接口：只召回切片，不调用大模型。"""
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_scope
+from app.api.deps import current_scope, require_admin
 from app.core.auth import AccessScope
+from app.core.errors import NotFoundError
+from app.core.utils import new_id
 from app.db.base import get_db
+from app.db.models import KnowledgeBase, RetrievalConfig
 from app.schemas.retrieval import SearchRequest, SearchResponse
+from app.services import retrieval_config
 from app.services.retrieval import retriever
 
 router = APIRouter(prefix="/retrieval", tags=["retrieval"])
@@ -24,22 +29,13 @@ def search(
 
 # ---------- 检索策略配置 ----------
 
-from pydantic import BaseModel, Field  # noqa: E402
-
-from app.api.deps import require_admin  # noqa: E402
-from app.core.errors import BadRequestError, NotFoundError  # noqa: E402
-from app.core.utils import new_id  # noqa: E402
-from app.db.models import KnowledgeBase, RetrievalConfig  # noqa: E402
-from app.services import retrieval_config  # noqa: E402
-
-
 class RetrievalConfigPayload(BaseModel):
     kb_id: str = Field(min_length=1)
     depth: str = Field(default="standard", pattern="^(fast|standard|deep)$")
-    top_k: int = Field(default=0, ge=0, le=50)
-    recall_depth: int = Field(default=0, ge=0, le=200)
-    rerank_enabled: bool = True
-    threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0, le=50)
+    recall_depth: int | None = Field(default=None, ge=0, le=200)
+    rerank_enabled: bool | None = None
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class PreviewPayload(BaseModel):
@@ -48,18 +44,18 @@ class PreviewPayload(BaseModel):
     depth: str | None = Field(default=None, pattern="^(fast|standard|deep)$")
 
 
+def _config_item(kb: KnowledgeBase, row: RetrievalConfig | None) -> dict:
+    return {"kb_id": kb.id, "kb_name": kb.name, "configured": row is not None,
+            **retrieval_config.from_row(row)}
+
+
 @router.get("/config", summary="检索策略列表")
 def list_configs(db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
-    kbs = db.query(KnowledgeBase).all()
+    query = db.query(KnowledgeBase, RetrievalConfig).outerjoin(
+        RetrievalConfig, RetrievalConfig.kb_id == KnowledgeBase.id)
     if scope.kb_ids is not None and not scope.is_admin:
-        kbs = [k for k in kbs if k.id in scope.kb_ids]
-    saved = {row.kb_id: row for row in db.query(RetrievalConfig).all()}
-    return [{
-        "kb_id": kb.id,
-        "kb_name": kb.name,
-        "configured": kb.id in saved,
-        **retrieval_config.resolve(kb.id, db),
-    } for kb in kbs]
+        query = query.filter(KnowledgeBase.id.in_(scope.kb_ids))
+    return [_config_item(kb, row) for kb, row in query]
 
 
 @router.get("/config/options", summary="检索档位说明")
@@ -70,28 +66,26 @@ def config_options(scope: AccessScope = Depends(current_scope)):
 @router.put("/config", summary="保存检索策略")
 def save_config(payload: RetrievalConfigPayload, db: Session = Depends(get_db),
                 scope: AccessScope = Depends(require_admin)):
-    if not db.get(KnowledgeBase, payload.kb_id):
+    kb = db.get(KnowledgeBase, payload.kb_id)
+    if kb is None:
         raise NotFoundError("knowledge_base", payload.kb_id)
     row = db.query(RetrievalConfig).filter(RetrievalConfig.kb_id == payload.kb_id).first()
     if row is None:
         row = RetrievalConfig(id=new_id("rcfg"), kb_id=payload.kb_id)
         db.add(row)
-    for key in ("depth", "top_k", "recall_depth", "rerank_enabled", "threshold"):
-        setattr(row, key, getattr(payload, key))
+    config = retrieval_config.merge_config(payload.depth, payload.model_dump())
+    for key in ("depth", *retrieval_config.SEARCH_FIELDS):
+        setattr(row, key, config[key])
     row.updated_by = scope.username
     db.commit()
-    return {"kb_id": payload.kb_id, **retrieval_config.resolve(payload.kb_id, db)}
+    return _config_item(kb, row)
 
 
 @router.post("/config/preview", response_model=SearchResponse, summary="按当前策略试搜")
 def preview(payload: PreviewPayload, db: Session = Depends(get_db),
             scope: AccessScope = Depends(current_scope)):
     """用指定档位跑一次真实检索，让人检查切块与命中轨迹。不落库、不调大模型。"""
-    if payload.depth and payload.depth not in retrieval_config.DEPTH_PRESETS:
-        raise BadRequestError(f"未知档位：{payload.depth}", code="UNKNOWN_DEPTH")
-    config = retrieval_config.resolve(payload.kb_id, db)
-    if payload.depth:
-        config = {**retrieval_config.DEPTH_PRESETS[payload.depth], "depth": payload.depth}
+    config = retrieval_config.resolve(payload.kb_id, db, depth=payload.depth)
     request = retrieval_config.apply_to_search(config, SearchRequest(
         query=payload.query, knowledge_base_ids=[payload.kb_id]))
     return retriever.search(db, request, access=scope)

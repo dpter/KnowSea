@@ -13,9 +13,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.db.models import RetrievalConfig
 
 DEPTH_PRESETS: dict[str, dict[str, Any]] = {
@@ -46,47 +46,48 @@ DEPTH_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_DEPTH = "standard"
+SEARCH_FIELDS = ("top_k", "recall_depth", "rerank_enabled", "threshold")
 
 
-def resolve(kb_id: str, db: Session | None = None) -> dict[str, Any]:
-    """解析某知识库实际使用的检索参数：档位默认值 + 库级覆盖。"""
-    depth = DEFAULT_DEPTH
-    overrides: dict[str, Any] = {}
-    if db is not None:
-        try:
-            row = db.query(RetrievalConfig).filter(RetrievalConfig.kb_id == kb_id).first()
-            if row:
-                depth = row.depth if row.depth in DEPTH_PRESETS else DEFAULT_DEPTH
-                for key in ("top_k", "recall_depth", "threshold"):
-                    value = getattr(row, key)
-                    if value:
-                        overrides[key] = value
-                overrides["rerank_enabled"] = bool(row.rerank_enabled)
-        except Exception:  # noqa: BLE001 - 配置读取失败不能拖垮检索
-            pass
+def merge_config(depth: str | None, overrides: dict[str, Any]) -> dict[str, Any]:
+    """只对条数沿用旧协议的 0 = 档位默认；阈值 0 和重排 False 均是有效覆盖。"""
+    if depth not in DEPTH_PRESETS:
+        depth = DEFAULT_DEPTH
+    config = {"depth": depth, **DEPTH_PRESETS[depth]}
+    for key in SEARCH_FIELDS:
+        value = overrides.get(key)
+        if value is None or (key in ("top_k", "recall_depth") and value == 0):
+            continue
+        config[key] = value
+    return config
 
-    preset = DEPTH_PRESETS[depth]
-    result = {key: preset[key] for key in ("top_k", "recall_depth", "rerank_enabled", "threshold")}
-    result.update(overrides)
-    result["depth"] = depth
-    result["label"] = preset["label"]
-    result["description"] = preset["description"]
-    return result
+
+def from_row(row: RetrievalConfig | None) -> dict[str, Any]:
+    if row is None:
+        return merge_config(DEFAULT_DEPTH, {})
+    # 旧页面只提交档位时，接口固定写入 (0, 0, True, 0)。新记录总是写入正的条数。
+    if row.top_k == row.recall_depth == 0 and row.rerank_enabled and row.threshold == 0:
+        return merge_config(row.depth, {})
+    return merge_config(row.depth, {key: getattr(row, key) for key in SEARCH_FIELDS})
+
+
+def resolve(kb_id: str | None, db: Session | None = None, *, depth: str | None = None,
+            overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """当前档位沿用库级配置；试用其他档位从预设开始。显式请求参数优先。"""
+    row = None
+    if db is not None and kb_id:
+        row = db.scalar(select(RetrievalConfig).where(RetrievalConfig.kb_id == kb_id))
+    saved = from_row(row)
+    if depth and depth != saved["depth"]:
+        return merge_config(depth, overrides or {})
+    if not overrides:
+        return saved
+    return merge_config(saved["depth"], {**saved, **overrides})
 
 
 def apply_to_search(config: dict[str, Any], request: Any) -> Any:
     """把档位参数写进检索请求。返回新对象，不修改入参。"""
-    data = {
-        "query": request.query,
-        "knowledge_base_ids": request.knowledge_base_ids,
-        "mode": request.mode,
-        "filters": request.filters,
-        "top_k": config["top_k"],
-        "threshold": config["threshold"],
-        "recall_depth": config["recall_depth"],
-        "rerank_enabled": config["rerank_enabled"],
-    }
-    return request.model_copy(update=data)
+    return request.model_copy(update={key: config[key] for key in SEARCH_FIELDS})
 
 
 def depth_options() -> list[dict[str, Any]]:

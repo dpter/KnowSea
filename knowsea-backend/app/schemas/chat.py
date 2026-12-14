@@ -17,6 +17,7 @@ class ChatRequest(BaseModel):
 
 
 class Citation(BaseModel):
+    document_id: str
     chunk_id: str
     document_title: str
     loc: str
@@ -32,6 +33,8 @@ class TraceStep(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    user_message_id: str
+    assistant_message_id: str
     session_id: str
     answer: str
     refused: bool = False
@@ -50,6 +53,7 @@ class FeedbackCreate(BaseModel):
     feedback_type: Literal["like", "dislike", "correct", "miss"]
     session_id: Optional[str] = None
     message_id: Optional[str] = None
+    correction: Optional[str] = Field(default=None, max_length=4000)
     kb_id: Optional[str] = None
     issue_type: Optional[str] = None
     source: str = "chat"
