@@ -4,7 +4,7 @@ import { del, get, patch, post, postForm, put, request } from './client'
 import type {
   SessionSummary, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
-  IngestJob, InstanceTestResult, KnowledgeBase, ModelChange, ModelInstance, ModelProvider, ModelRoute,
+  IngestJob, InstanceTestResult, KnowledgeBase, KnowledgeBaseInput, KnowledgeBaseListItem, ModelChange, ModelInstance, ModelProvider, ModelRoute,
   Page, RecentUpload, RetrievalConfigItem, RetrievalDepth, SearchResult, UploadCapabilities,
 } from './types'
 
@@ -12,7 +12,13 @@ export const knowledgeApi = {
   listKb: (params?: { keyword?: string; page?: number; size?: number; active_only?: 'true' }, signal?: AbortSignal) =>
     request<Page<KnowledgeBase>>('/knowledge-bases', { query: params, signal }),
 
+  listWithCounts: (params: { keyword?: string; page: number; size: number }, signal?: AbortSignal) =>
+    request<Page<KnowledgeBaseListItem>>('/knowledge-bases', { query: { ...params, include_counts: 'true' }, signal }),
+
   getKb: (id: string) => get<KnowledgeBase>(`/knowledge-bases/${id}`),
+  createKb: (body: KnowledgeBaseInput) => post<KnowledgeBase>('/knowledge-bases', body),
+  updateKb: (id: string, body: KnowledgeBaseInput) =>
+    patch<KnowledgeBase>(`/knowledge-bases/${encodeURIComponent(id)}`, body),
 
   listDocuments: (kbId: string) =>
     get<Page<DocumentItem>>(`/knowledge-bases/${kbId}/documents`, { size: 100 }),

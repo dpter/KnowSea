@@ -34,6 +34,7 @@ from app.schemas.knowledge import (
     DocumentUploadResult,
     JobOut,
     KnowledgeBaseCreate,
+    KnowledgeBaseListItem,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
     RecentUploadOut,
@@ -116,27 +117,45 @@ def _chunk_out(chunk: Chunk) -> ChunkOut:
 
 # ---------- 知识库 ----------
 
-@kb_router.get("", response_model=Page[KnowledgeBaseOut], summary="知识库列表")
+@kb_router.get("", response_model=Page[KnowledgeBaseListItem], summary="知识库列表")
 def list_kb(
     keyword: Optional[str] = None,
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     active_only: bool = False,
+    include_counts: bool = Query(False, description="附带可见文档数和已发布切片数"),
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
     stmt = select(KnowledgeBase)
     if active_only:
         stmt = stmt.where(KnowledgeBase.status == "active")
-    if keyword:
-        stmt = stmt.where(KnowledgeBase.name.contains(keyword))
+    if keyword and (term := keyword.strip()):
+        stmt = stmt.where(or_(KnowledgeBase.name.contains(term, autoescape=True),
+                              KnowledgeBase.domain.contains(term, autoescape=True)))
     if not scope.is_admin and scope.kb_ids is not None:
         stmt = stmt.where(KnowledgeBase.id.in_(scope.kb_ids or [""]))
     total = _count(db, stmt)
     items = db.scalars(stmt.order_by(KnowledgeBase.created_at.desc(), KnowledgeBase.id)
                        .offset((page - 1) * size).limit(size)).all()
-    return Page(items=[KnowledgeBaseOut.model_validate(i) for i in items],
-                total=total, page=page, size=size)
+    document_counts: dict[str, int] = {}
+    chunk_counts: dict[str, int] = {}
+    if include_counts and items:
+        kb_ids = [kb.id for kb in items]
+        # 只聚合本页的库，不读取文档实体或切片正文，且不受文档分页上限影响。
+        documents = _apply_scope(select(Document.kb_id, func.count(Document.id)).where(
+            Document.kb_id.in_(kb_ids), Document.status != "deleted",
+        ), scope).group_by(Document.kb_id)
+        chunks = _apply_scope(select(Document.kb_id, func.count(Chunk.id)).select_from(Document)
+            .join(Chunk, Chunk.document_id == Document.id).where(
+                Document.kb_id.in_(kb_ids), published_chunk(),
+            ), scope).group_by(Document.kb_id)
+        document_counts = {kb_id: count for kb_id, count in db.execute(documents)}
+        chunk_counts = {kb_id: count for kb_id, count in db.execute(chunks)}
+    return Page(items=[KnowledgeBaseListItem.model_validate(kb).model_copy(update={
+        "document_count": document_counts.get(kb.id, 0),
+        "published_chunk_count": chunk_counts.get(kb.id, 0),
+    } if include_counts else None) for kb in items], total=total, page=page, size=size)
 
 
 @kb_router.post("", response_model=KnowledgeBaseOut, status_code=201, summary="新建知识库")

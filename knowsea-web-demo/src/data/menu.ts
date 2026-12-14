@@ -61,7 +61,7 @@ export const menuGroups: MenuGroup[] = [
         { id: 'sync', title: '同步任务', icon: 'Refresh', view: 'sync' },
       ] },
       { id: 'knowledge', title: '知识库', icon: 'FolderOpened', pages: [
-        { id: 'list', title: '知识库列表', icon: 'FolderOpened' },
+        { id: 'list', title: '知识库列表', icon: 'FolderOpened', view: 'knowledgeBaseList' },
         { id: 'documents', title: '文档管理', icon: 'Document', view: 'documentManage' },
         { id: 'chunks', title: '切片管理', icon: 'Files', view: 'chunkManage' },
         { id: 'retrieval-config', title: '检索配置', icon: 'Setting', view: 'retrieval' },

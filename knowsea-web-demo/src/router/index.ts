@@ -12,6 +12,7 @@ const viewComponents: Record<string, () => Promise<any>> = {
   retrieval: () => import('@/views/RetrievalConfigPage.vue'),
   modelLlm: () => import('@/views/ModelManagePage.vue'),
   chunkManage: () => import('@/views/ChunkManagePage.vue'),
+  knowledgeBaseList: () => import('@/views/KnowledgeBaseListPage.vue'),
   documentManage: () => import('@/views/DocumentManagePage.vue'),
   pipelineMonitor: () => import('@/views/PipelineMonitorPage.vue'),
   jobRetry: () => import('@/views/JobRetryPage.vue'),

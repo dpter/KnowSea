@@ -7,7 +7,7 @@
  * 后续想接更多页面，只需要在这里加一条，不用改页面组件。
  */
 
-import { chatApi, evaluationApi, knowledgeApi } from '@/api'
+import { chatApi, evaluationApi } from '@/api'
 import { get } from '@/api/client'
 import type { PageConfig } from './pageTypes'
 
@@ -66,32 +66,6 @@ interface Binding {
 }
 
 const bindings: Record<string, Binding[]> = {
-  '/data/knowledge/list': [
-    {
-      sectionTitle: '全部知识库',
-      load: async () => {
-        const { items } = await knowledgeApi.listKb({ size: 100 })
-        const stats = await Promise.all(items.map(async kb => {
-          const docs = await knowledgeApi.listDocuments(kb.id).catch(() => null)
-          return {
-            docs: docs?.total ?? 0,
-            chunks: docs?.items.reduce((sum, d) => sum + d.chunk_count, 0) ?? 0,
-          }
-        }))
-        return items.map((kb, i) => ({
-          name: kb.name,
-          domain: kb.domain || '—',
-          docs: stats[i].docs,
-          chunks: stats[i].chunks,
-          models: [kb.llm_model, kb.embedding_model, kb.rerank_model].filter(Boolean).join(' / '),
-          scope: kb.visibility,
-          status: kb.status === 'active' ? '生效' : '停用',
-          owner: kb.owner || '—',
-        }))
-      },
-    },
-  ],
-
   '/evaluation/center/sets': [
     {
       sectionTitle: '评测集列表',

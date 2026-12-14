@@ -94,50 +94,6 @@ export const dataPages = {
     },
   ]),
 
-  '/data/knowledge/list': page('知识库列表', '多库隔离，按业务线 / 项目划分知识域', [
-    {
-      type: 'stats', items: [
-        { label: '知识库总数', value: 12, icon: 'FolderOpened', tone: 'primary' },
-        { label: '生效中', value: 10, icon: 'CircleCheck', tone: 'success' },
-        { label: '已停用', value: 2, icon: 'WarningFilled', tone: 'danger' },
-        { label: '本月新增', value: 2, icon: 'Plus', tone: 'info' },
-      ],
-    },
-    {
-      type: 'table', title: '全部知识库',
-      columns: [
-        col('name', '知识库名称', { minWidth: 180 }),
-        col('domain', '业务域'),
-        col('docs', '文档数', { width: 90 }),
-        col('chunks', '切片数', { width: 100 }),
-        col('models', '关联模型', { minWidth: 200 }),
-        col('scope', '可见范围', { width: 120 }),
-        col('status', '状态', { width: 100, valueType: 'tag', tagMap: statusMap }),
-        col('owner', '创建人', { width: 90 }),
-      ],
-      data: rows(
-        ['name', 'domain', 'docs', 'chunks', 'models', 'scope', 'status', 'owner'],
-        [
-          '客服 FAQ 库|客户服务|1,026|18,420|qwen-plus / bge-m3 / bge-reranker|全公司|生效|李娜',
-          '工装设备库|生产制造|864|14,206|qwen-plus / bge-m3 / bge-reranker|生产部|生效|张伟',
-          '制度规范库|行政合规|486|9,312|deepseek-v3 / bge-m3|全公司|生效|李娜',
-          '产品手册库|产品研发|612|8,940|qwen-plus / bge-m3 / bge-reranker|产品中心|生效|王强',
-          'HR 政策库|人力资源|238|3,108|deepseek-v3 / bge-m3|全公司|生效|陈静',
-          '售后服务库|客户服务|326|2,884|qwen-plus / bge-m3|客服部|生效|李娜',
-          '安全操作规程|生产制造|142|1,206|本地 qwen2.5 / bge-m3|生产部|生效|张伟',
-          '新业务试点库|战略|48|126|deepseek-v3 / bge-m3|试点组|草稿|王强',
-          '旧版产品库|产品研发|—|—|—|产品中心|停用|王强',
-        ]
-      ),
-      searchPlaceholder: '搜索知识库名称或业务域',
-      actions: ['新建知识库', '复制', '归档'],
-    },
-    {
-      type: 'alert', alertType: 'success', title: '检索优先级',
-      message: '同等相关度下优先召回「生效 + 最新版本 + 未过期」的文档；过期版本自动降权但保留可回溯。',
-    },
-  ]),
-
   '/data/knowledge/documents': page('文档管理', '版本、有效期、标签与密级治理核心', [
     {
       type: 'stats', items: [

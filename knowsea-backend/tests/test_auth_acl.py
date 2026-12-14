@@ -136,3 +136,54 @@ class AuthAclTests(TestCase):
         response = self.client.get(f"{PREFIX}/knowledge-bases", headers=self.headers(token))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual([k["id"] for k in response.json()["items"]], ["kb-faq"])
+
+    def test_kb_counts_cover_all_visible_documents_and_only_published_chunks(self):
+        with self.sessions.begin() as db:
+            for i in range(105):
+                doc_id = f"doc-extra-{i}"
+                db.add(Document(id=doc_id, kb_id="kb-faq", title=doc_id, status="ready",
+                                security_level="内部", active_revision="latest"))
+                db.add(Chunk(id=f"chunk-extra-{i}", document_id=doc_id, kb_id="kb-faq",
+                             content="测试正文", ingest_revision="latest"))
+            db.add(Document(id="doc-hidden", kb_id="kb-faq", title="不可见文档",
+                            status="ready", security_level="机密"))
+            db.add(Document(id="doc-deleted", kb_id="kb-faq", title="已删除文档",
+                            status="deleted", security_level="内部"))
+            db.add_all([
+                Chunk(id="old", document_id="doc-extra-0", kb_id="kb-faq", content="旧版本",
+                      ingest_revision="old"),
+                Chunk(id="pending", document_id="doc-extra-0", kb_id="kb-faq", content="未发布",
+                      ingest_revision="latest", vector_status="pending"),
+                Chunk(id="hidden", document_id="doc-hidden", kb_id="kb-faq", content="保密"),
+            ])
+        headers = self.headers(self.login("operator", "operator123"))
+        response = self.client.get(f"{PREFIX}/knowledge-bases", params={"include_counts": True}, headers=headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        item, = response.json()["items"]
+        self.assertEqual(item["id"], "kb-faq")
+        self.assertEqual((item["document_count"], item["published_chunk_count"]), (106, 106))
+        response = self.client.get(f"{PREFIX}/knowledge-bases", headers=headers)
+        self.assertIsNone(response.json()["items"][0]["published_chunk_count"])
+
+    def test_admin_can_create_search_and_edit_kb_metadata(self):
+        url = f"{PREFIX}/knowledge-bases"
+        headers = self.headers(self.login("admin", "admin"))
+        response = self.client.post(url, json={"name": " 新知识库 ", "domain": "验收业务域"}, headers=headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        kb_id = response.json()["id"]
+        result = self.client.get(url, params={"keyword": "验收业务域", "include_counts": True}, headers=headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        item, = result.json()["items"]
+        self.assertEqual((item["id"], item["name"], item["document_count"], item["published_chunk_count"]),
+                         (kb_id, "新知识库", 0, 0))
+        self.assertEqual(self.client.patch(f"{url}/{kb_id}", json={"name": "   "}, headers=headers).status_code, 422)
+        self.assertEqual(self.client.patch(f"{url}/{kb_id}", json={"visibility": None}, headers=headers).status_code, 422)
+        result = self.client.patch(f"{url}/{kb_id}", json={"name": "已改名", "domain": None,
+                                                            "description": "新描述", "visibility": "研发部"}, headers=headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        item = self.client.get(f"{url}/{kb_id}", headers=headers).json()
+        self.assertEqual((item["name"], item["domain"], item["description"], item["visibility"]),
+                         ("已改名", None, "新描述", "研发部"))
+        user_headers = self.headers(self.login("operator", "operator123"))
+        self.assertEqual(self.client.patch(f"{url}/kb-faq", json={"name": "不可修改"},
+                                           headers=user_headers).status_code, 403)

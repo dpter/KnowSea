@@ -36,6 +36,18 @@ export interface KnowledgeBase {
   updated_at: string
 }
 
+export interface KnowledgeBaseListItem extends KnowledgeBase {
+  document_count: number | null
+  published_chunk_count: number | null
+}
+
+export interface KnowledgeBaseInput {
+  name: string
+  domain?: string | null
+  description?: string | null
+  visibility: string
+}
+
 export interface DocumentItem {
   id: string
   kb_id: string

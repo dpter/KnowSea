@@ -1,15 +1,19 @@
 """知识库 / 文档 / 切片 / 任务的请求与响应模型。"""
 
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from app.schemas.common import ORMModel
 
 
+KnowledgeBaseName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+KnowledgeBaseVisibility = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+
+
 class KnowledgeBaseBase(BaseModel):
-    name: str = Field(min_length=1, max_length=128)
+    name: str
     domain: Optional[str] = None
     description: Optional[str] = None
     visibility: str = "全公司"
@@ -20,18 +24,28 @@ class KnowledgeBaseBase(BaseModel):
 
 
 class KnowledgeBaseCreate(KnowledgeBaseBase):
+    name: KnowledgeBaseName
+    domain: Optional[str] = Field(default=None, max_length=64)
+    visibility: KnowledgeBaseVisibility = "全公司"
     id: Optional[str] = Field(default=None, description="不传则自动生成 kb-xxxx")
 
 
 class KnowledgeBaseUpdate(BaseModel):
-    name: Optional[str] = None
-    domain: Optional[str] = None
+    name: KnowledgeBaseName | None = None
+    domain: Optional[str] = Field(default=None, max_length=64)
     description: Optional[str] = None
     status: Optional[str] = None
-    visibility: Optional[str] = None
+    visibility: KnowledgeBaseVisibility | None = None
     embedding_model: Optional[str] = None
     rerank_model: Optional[str] = None
     llm_model: Optional[str] = None
+
+    @field_validator("name", "visibility", "status")
+    @classmethod
+    def reject_explicit_null(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("不能设为空值；不修改时请省略该字段")
+        return value
 
 
 class KnowledgeBaseOut(ORMModel, KnowledgeBaseBase):
@@ -39,6 +53,11 @@ class KnowledgeBaseOut(ORMModel, KnowledgeBaseBase):
     status: str
     created_at: datetime
     updated_at: datetime
+
+
+class KnowledgeBaseListItem(KnowledgeBaseOut):
+    document_count: int | None = None
+    published_chunk_count: int | None = None
 
 
 class DocumentBase(BaseModel):
