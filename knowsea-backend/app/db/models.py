@@ -270,6 +270,25 @@ class EvaluationRun(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="completed", comment="状态：running/completed/failed")
 
 
+class RetrievalConfig(TimestampMixin, Base):
+    """按知识库保存的检索策略；未配置时用档位默认值。"""
+
+    __tablename__ = "retrieval_configs"
+    __table_args__ = (
+        UniqueConstraint("kb_id", name="uq_retrieval_configs_kb"),
+        {**TABLE_OPTIONS, "comment": "检索策略表：按知识库保存检索深度与参数"},
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="配置ID")
+    kb_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="知识库ID")
+    depth: Mapped[str] = mapped_column(String(16), default="standard", comment="检索档位：fast/standard/deep")
+    top_k: Mapped[int] = mapped_column(Integer, default=0, comment="覆盖返回条数，0 表示用档位默认")
+    recall_depth: Mapped[int] = mapped_column(Integer, default=0, comment="覆盖召回深度，0 表示用档位默认")
+    rerank_enabled: Mapped[bool] = mapped_column(Boolean, default=True, comment="是否启用重排")
+    threshold: Mapped[float] = mapped_column(Float, default=0.0, comment="稠密分阈值")
+    updated_by: Mapped[Optional[str]] = mapped_column(String(64), comment="最近修改人")
+
+
 class ModelProvider(TimestampMixin, Base):
     """模型提供方：一个可访问的端点（远程 API 或本地推理服务）。"""
 

@@ -168,3 +168,45 @@ python -m unittest discover -s tests -v
   填 `{"chat_template_kwargs": {"enable_thinking": false}}` 即可关闭；连通测试与正式调用都会带上。
 - 模型标识随意（llama-server 单模型服务，`model` 字段不影响路由到哪个权重）。
 - 下载源：国内走 ModelScope（`https://www.modelscope.cn/models/Qwen/Qwen3-8B-GGUF/resolve/master/Qwen3-8B-Q4_K_M.gguf`）。
+
+## 备注：Embedding 切换实验已撤销
+
+曾在 2026-12-13 实现过 embedding 模型可切换（本地/远程）与索引重建回退，
+因影响面较大（维度绑定索引、需重建、失败回退链路），已于当日**全部撤销**，
+当前 embedding 仍固定使用内置 BGE-M3（本地稠密+稀疏），不可在页面切换。
+撤销后代码回到提交 475514e 的状态。若以后重启该项目，不要假设存在 `/models/embedding` 接口。
+
+## 切片管理接口
+
+- `GET /api/v1/documents/chunks`：全局切片列表，支持 keyword / kb_id / document_id / vector_status 过滤与分页。
+  权限在 SQL 层下推，越权知识库的切片不会进入结果。
+- `GET /api/v1/documents/chunks/stats`：切片统计（总量、就绪、失败、等待、低质量、未命中、平均质量分）。
+
+注意：静态路径 `/documents/chunks` 定义在独立的 `chunk_router`，必须在 `doc_router` 的
+`/{document_id}` 之前注册，否则会被动态路由吃掉返回 404。
+
+## 检索配置（档位化）
+
+检索策略按知识库存 `retrieval_configs`，用户只选档位，不手填切分正则、TopK 和阈值：
+
+- 快速 fast：返回 5 / 召回 12 / 不重排
+- 标准 standard：返回 8 / 召回 24 / 重排（默认）
+- 深度 deep：返回 12 / 召回 40 / 重排 + 稠密阈值 0.15
+
+接口：`GET/PUT /retrieval/config`、`GET /retrieval/config/options`、
+`POST /retrieval/config/preview`（按草稿档位真实试搜，不调大模型）。
+
+**评测必须传 config_snapshot 才有效**：`POST /evaluation-sets/runs` 的
+`config_snapshot={"depth":"fast"}` 会被解析成实际检索参数（top_k/recall_depth/threshold/rerank），
+写入结果的 `config_snapshot.effective` 供历史对比。只存快照不生效的旧行为已修复。
+
+召回率按期望**文档**去重计算，同一文档多个切片命中不会重复加分（避免 Recall > 1）。
+
+## 文档管理接口
+
+- `GET /api/v1/documents/manage`：跨库文档列表，支持 keyword / kb_id / status 过滤与分页。
+- `GET /api/v1/documents/manage/stats`：总量、已生效、处理中、即将到期（30 天内）、已过期、切片总数。
+
+两者都在 `chunk_router` 上（静态路径先于 `/{document_id}` 注册），
+并按当前用户的知识库、密级、部门做 SQL 层权限下推。
+历史文档的 `file_size` 等字段可能为 NULL，`DocumentOut` 已放宽以兼容。

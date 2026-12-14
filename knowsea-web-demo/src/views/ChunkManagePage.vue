@@ -1,0 +1,162 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { documentApi, knowledgeApi } from '@/api'
+import type { ChunkItem, ChunkStats, KnowledgeBase, Page } from '@/api/types'
+
+const loading = ref(false)
+const rows = ref<ChunkItem[]>([])
+const total = ref(0)
+const stats = ref<ChunkStats | null>(null)
+const kbs = ref<KnowledgeBase[]>([])
+const page = ref(1)
+const size = ref(20)
+
+const filters = reactive({ keyword: '', kb_id: '', vector_status: '' })
+
+const statusType = (s: string) => s === 'ready' ? 'success' : s === 'failed' ? 'danger' : 'warning'
+
+async function load() {
+  loading.value = true
+  try {
+    const [result, s, kbResult] = await Promise.all([
+      documentApi.chunks({
+        keyword: filters.keyword || undefined,
+        kb_id: filters.kb_id || undefined,
+        vector_status: filters.vector_status || undefined,
+        page: page.value, size: size.value,
+      }),
+      documentApi.chunkStats(),
+      knowledgeApi.listKb({ page: 1, size: 100 }),
+    ])
+    rows.value = (result as Page<ChunkItem>).items
+    total.value = (result as Page<ChunkItem>).total
+    stats.value = s
+    kbs.value = kbResult.items
+  } catch (e: any) {
+    ElMessage.error(`加载切片失败：${e?.message || '未知错误'}`)
+  } finally {
+    loading.value = false
+  }
+}
+
+function search() {
+  page.value = 1
+  load()
+}
+
+function onPage(p: number) {
+  page.value = p
+  load()
+}
+
+function kbName(id: string) {
+  return kbs.value.find(k => k.id === id)?.name || id
+}
+
+function summary(v: string | number) {
+  return String(v ?? 0)
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div class="page" v-loading="loading">
+    <div class="page-heading">
+      <div>
+        <h1>切片管理</h1>
+        <p>查看已发布切片的内容、定位、质量分与命中情况；数据来自业务库，越权知识库的切片不会出现在列表里。</p>
+      </div>
+      <el-button @click="load">刷新</el-button>
+    </div>
+
+    <div class="stats-grid" v-if="stats">
+      <div class="stat-item"><span>切片总量</span><strong>{{ summary(stats.total) }}</strong></div>
+      <div class="stat-item"><span>向量就绪</span><strong class="ok">{{ summary(stats.ready) }}</strong></div>
+      <div class="stat-item"><span>低质量</span><strong class="warn">{{ summary(stats.low_quality) }}</strong></div>
+      <div class="stat-item"><span>未命中</span><strong class="info">{{ summary(stats.never_hit) }}</strong></div>
+      <div class="stat-item"><span>向量失败</span><strong class="bad">{{ summary(stats.failed) }}</strong></div>
+      <div class="stat-item"><span>平均质量分</span><strong>{{ summary(stats.avg_quality) }}</strong></div>
+    </div>
+
+    <el-card class="section-card" shadow="never">
+      <template #header><span class="section-title">切片列表</span></template>
+      <div class="filters">
+        <el-input v-model="filters.keyword" placeholder="搜索切片内容" clearable style="width: 280px"
+          @keyup.enter="search" />
+        <el-select v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 200px"
+          @change="search">
+          <el-option v-for="k in kbs" :key="k.id" :label="k.name" :value="k.id" />
+        </el-select>
+        <el-select v-model="filters.vector_status" clearable placeholder="全部向量状态" style="width: 160px"
+          @change="search">
+          <el-option label="就绪" value="ready" />
+          <el-option label="等待" value="pending" />
+          <el-option label="失败" value="failed" />
+        </el-select>
+        <el-button type="primary" @click="search">搜索</el-button>
+      </div>
+
+      <el-table :data="rows" size="small" border>
+        <el-table-column label="切片 ID" width="140">
+          <template #default="{ row }"><span class="mono">{{ row.id }}</span></template>
+        </el-table-column>
+        <el-table-column label="内容摘要" min-width="280" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.content }}</template>
+        </el-table-column>
+        <el-table-column label="所属文档" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.document_title || row.document_id }}</template>
+        </el-table-column>
+        <el-table-column label="知识库" min-width="130" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.kb_name || kbName(row.kb_id) }}</template>
+        </el-table-column>
+        <el-table-column label="页码 / 章节" width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.page_no ? `P${row.page_no}` : '—' }}{{ row.section_path ? ` / ${row.section_path}` : '' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="标签" width="130" show-overflow-tooltip>
+          <template #default="{ row }">{{ (row.tags || []).join(', ') || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="质量分" width="90">
+          <template #default="{ row }">{{ row.quality_score }}</template>
+        </el-table-column>
+        <el-table-column label="命中" width="80">
+          <template #default="{ row }">{{ row.hit_count }}</template>
+        </el-table-column>
+        <el-table-column label="向量状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" effect="light" :type="statusType(row.vector_status)">
+              {{ row.vector_status }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="false" label="图片" width="60">
+          <template #default="{ row }">{{ (row.images || []).length }}</template>
+        </el-table-column>
+      </el-table>
+
+      <div class="pager">
+        <el-pagination background layout="total, prev, pager, next" :total="total"
+          v-model:current-page="page" :page-size="size" @current-change="onPage" />
+      </div>
+      <div v-if="!rows.length && !loading" class="empty">没有符合条件的切片</div>
+    </el-card>
+  </div>
+</template>
+
+<style scoped>
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat-item { border: 1px solid var(--el-border-color-light); border-radius: 8px; padding: 12px 14px; background: var(--el-bg-color); display: flex; flex-direction: column; gap: 6px; }
+.stat-item span { font-size: 12px; color: var(--el-text-color-secondary); }
+.stat-item strong { font-size: 20px; font-weight: 500; }
+.filters { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.pager { display: flex; justify-content: flex-end; margin-top: 14px; }
+.empty { color: var(--el-text-color-placeholder); font-size: 13px; padding: 16px 0; text-align: center; }
+.mono { font-family: monospace; font-size: 12px; }
+.ok { color: var(--el-color-success); }
+.warn { color: var(--el-color-warning); }
+.info { color: var(--el-color-info); }
+.bad { color: var(--el-color-danger); }
+</style>

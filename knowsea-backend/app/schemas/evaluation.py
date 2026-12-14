@@ -33,15 +33,16 @@ class EvaluationRunRequest(BaseModel):
 class EvaluationRunOut(ORMModel):
     id: str
     set_id: str
-    config_snapshot: dict
-    recall_at_5: float
-    mrr: float
-    groundedness: float
-    hit_rate: float = 0.0
-    answer_relevancy: float = 0.0
-    context_precision: float = 0.0
-    context_recall: float = 0.0
-    refusal_accuracy: float = 0.0
-    case_count: int = 0
-    duration_ms: int = 0
+    config_snapshot: dict = Field(default_factory=dict)
+    # 历史记录可能有 NULL（早期版本没写全指标），容忍后前端才能列出完整历史
+    recall_at_5: float | None = None
+    mrr: float | None = None
+    groundedness: float | None = None
+    hit_rate: float | None = None
+    answer_relevancy: float | None = None
+    context_precision: float | None = None
+    context_recall: float | None = None
+    refusal_accuracy: float | None = None
+    case_count: int | None = None
+    duration_ms: int | None = None
     status: str

@@ -21,10 +21,11 @@ from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
+from app.core.auth import AccessScope, hash_password
 from app.core.config import settings
 from app.db.base import Base, get_db
 from app.db.ingest_schema import upgrade_ingest_schema
-from app.db.models import Chunk, Document, IngestJob, KnowledgeBase
+from app.db.models import Chunk, Document, IngestJob, KnowledgeBase, User
 from app.db.publication import published_chunk
 from app.integrations.parsers.base import ParsedBlock, ParsedDocument
 from app.integrations.parsers.mineru import MinerUParser
@@ -412,3 +413,95 @@ class ComponentTests(TestCase):
             with self.assertRaises(TimeoutError):
                 parser._poll_result(client, "batch")
         client.get.assert_called_once()
+
+
+class ChunkManagementTests(TestCase):
+    def setUp(self):
+        from app.api.deps import current_scope
+        from app.db.base import get_db
+
+        temp = self.enterContext(TemporaryDirectory())
+        self.engine = create_engine(f"sqlite:///{Path(temp, 'chunks.db').as_posix()}")
+        self.addCleanup(self.engine.dispose)
+        Base.metadata.create_all(self.engine)
+        self.sessions = sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        with self.sessions.begin() as db:
+            db.add_all([
+                User(id="u-admin", username="admin", password_hash=hash_password("admin"),
+                     role="admin", kb_ids=[], security_levels=[], is_active=True),
+                User(id="u-op", username="operator", password_hash=hash_password("operator123"),
+                     role="user", kb_ids=["kb-a"], security_levels=[], is_active=True),
+            ])
+            for i, kb_id in enumerate(["kb-a", "kb-b"]):
+                db.add(KnowledgeBase(id=kb_id, name=f"库{i}", status="active"))
+                db.add(Document(id=f"d-{kb_id}", kb_id=kb_id, title=f"{kb_id}.md",
+                                status="ready", content_hash=f"h-{kb_id}"))
+                db.add(Chunk(id=f"c-{kb_id}", document_id=f"d-{kb_id}", kb_id=kb_id,
+                             content=f"{kb_id} 的切片内容", quality_score=0.8,
+                             hit_count=1, vector_status="ready", tags=[]))
+        self.enterContext(patch.dict(app.dependency_overrides, {
+            get_db: _yield_session(self.sessions),
+            current_scope: lambda: AccessScope(username="admin", role="admin", is_admin=True),
+        }))
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def test_stats_and_list_include_real_chunks(self):
+        stats = self.client.get(f"{PREFIX}/documents/chunks/stats").json()
+        self.assertEqual(stats["total"], 2)
+        items = self.client.get(f"{PREFIX}/documents/chunks").json()
+        self.assertEqual(items["total"], 2)
+        self.assertTrue(all("document_title" in row for row in items["items"]))
+
+    def test_keyword_filter(self):
+        items = self.client.get(f"{PREFIX}/documents/chunks", params={"keyword": "kb-b"}).json()
+        self.assertEqual(items["total"], 1)
+
+
+def _yield_session(sessions):
+    def inner():
+        with sessions() as db:
+            yield db
+    return inner
+
+
+class DocumentManagementTests(TestCase):
+    def setUp(self):
+        from app.api.deps import current_scope
+        from app.db.base import get_db
+
+        temp = self.enterContext(TemporaryDirectory())
+        self.engine = create_engine(f"sqlite:///{Path(temp, 'docs.db').as_posix()}")
+        self.addCleanup(self.engine.dispose)
+        Base.metadata.create_all(self.engine)
+        self.sessions = sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        with self.sessions.begin() as db:
+            db.add(KnowledgeBase(id="kb-a", name="库A", status="active"))
+            db.add(KnowledgeBase(id="kb-b", name="库B", status="active"))
+            db.add(Document(id="d-a", kb_id="kb-a", title="文档A", status="ready",
+                            security_level="内部", department="客服部", version="V1.0",
+                            chunk_count=10, valid_to="2027-01-01"))
+            db.add(Document(id="d-b", kb_id="kb-b", title="文档B", status="expired",
+                            security_level="机密", department="技术部", version="V2.0",
+                            chunk_count=5, valid_to="2020-01-01"))
+        self.enterContext(patch.dict(app.dependency_overrides, {
+            get_db: _yield_session(self.sessions),
+            current_scope: lambda: AccessScope(username="admin", role="admin", is_admin=True),
+        }))
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def test_list_and_stats(self):
+        rows = self.client.get(f"{PREFIX}/documents/manage").json()
+        self.assertEqual(rows["total"], 2)
+        self.assertTrue(all("kb_name" in row for row in rows["items"]))
+        stats = self.client.get(f"{PREFIX}/documents/manage/stats").json()
+        self.assertEqual(stats["total"], 2)
+        self.assertEqual(stats["ready"], 1)
+        self.assertEqual(stats["total_chunks"], 15)
+
+    def test_filter_by_status_and_keyword(self):
+        rows = self.client.get(f"{PREFIX}/documents/manage", params={"status": "expired"}).json()
+        self.assertEqual(rows["total"], 1)
+        rows = self.client.get(f"{PREFIX}/documents/manage", params={"keyword": "文档A"}).json()
+        self.assertEqual(rows["total"], 1)

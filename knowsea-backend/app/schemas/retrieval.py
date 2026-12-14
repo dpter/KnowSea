@@ -12,6 +12,8 @@ class SearchRequest(BaseModel):
     threshold: float = Field(default=0.0, ge=0.0, le=1.0, description="仅作用于稠密语义分，稀疏分不适用")
     mode: Literal["vector", "bm25", "hybrid"] = "hybrid"
     filters: dict[str, Any] = Field(default_factory=dict, description="元数据过滤条件")
+    recall_depth: int | None = Field(default=None, ge=1, le=200, description="召回深度覆盖；不传用全局配置")
+    rerank_enabled: bool | None = Field(default=None, description="是否重排覆盖；不传用全局配置")
 
 
 class RetrievedChunk(BaseModel):

@@ -111,9 +111,21 @@ def _clip(text: str) -> str:
     return text if len(text) <= limit else text[:limit]
 
 
+# 单次检索的重排开关覆盖；None 表示用全局配置。
+# 用上下文变量而非函数参数，避免破坏已有的 mock 与调用约定。
+_request_rerank_override: bool | None = None
+
+
+def set_rerank_override(value: bool | None) -> None:
+    global _request_rerank_override
+    _request_rerank_override = value
+
+
 def rerank_docs(question: str, docs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
     """有模型时重排并动态截断；返回 (结果, 是否真的应用了重排)。"""
     if not docs or not question:
+        return docs, False
+    if _request_rerank_override is False:
         return docs, False
     model = get_reranker_model()
     if model is None:

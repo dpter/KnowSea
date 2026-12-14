@@ -37,6 +37,16 @@ export interface DocumentItem {
   chunk_count: number
   created_at: string
   updated_at: string
+  kb_name?: string
+}
+
+export interface DocumentStats {
+  total: number
+  ready: number
+  draft: number
+  expiring: number
+  expired: number
+  total_chunks: number
 }
 
 export interface RecentUpload {
@@ -120,6 +130,37 @@ export interface InstanceTestResult {
   message: string
 }
 
+export interface ChunkItem {
+  id: string
+  document_id: string
+  kb_id: string
+  content: string
+  block_order?: number | null
+  block_type?: string | null
+  page_no?: number | null
+  section_path?: string | null
+  tags: string[]
+  quality_score: number
+  hit_count: number
+  vector_status: string
+  embedding_model?: string | null
+  retrieval_note?: string | null
+  images: string[]
+  document_title?: string
+  kb_name?: string
+  created_at: string
+}
+
+export interface ChunkStats {
+  total: number
+  ready: number
+  failed: number
+  pending: number
+  low_quality: number
+  never_hit: number
+  avg_quality: number
+}
+
 export interface Chunk {
   id: string
   document_id: string
@@ -181,6 +222,12 @@ export interface IngestJob {
   created_at: string
 }
 
+export interface RouteStat {
+  name: string
+  hit_count: number
+  weight: number
+}
+
 export interface SearchHit {
   chunk_id: string
   document_id: string
@@ -190,6 +237,11 @@ export interface SearchHit {
   score: number
   page_no?: number | null
   section_path?: string | null
+  routes?: string[]
+  rrf_score?: number | null
+  rerank_score?: number | null
+  retrieval_note?: string | null
+  images?: string[]
 }
 
 export interface SearchResult {
@@ -198,6 +250,8 @@ export interface SearchResult {
   total: number
   chunks: SearchHit[]
   took_ms: number
+  routes?: RouteStat[]
+  rerank_applied?: boolean
 }
 
 export interface Citation {
@@ -237,6 +291,40 @@ export interface FeedbackItem {
   priority: string
   status: string
   kb_id?: string | null
+}
+
+export interface RetrievalDepth {
+  depth: 'fast' | 'standard' | 'deep'
+  label: string
+  description: string
+  top_k: number
+  recall_depth: number
+  rerank_enabled: boolean
+  threshold: number
+}
+
+export interface RetrievalConfigItem extends RetrievalDepth {
+  kb_id: string
+  kb_name: string
+  configured: boolean
+}
+
+export interface EvalRunItem {
+  id: string
+  set_id: string
+  config_snapshot: Record<string, any>
+  recall_at_5: number
+  mrr: number
+  hit_rate: number
+  groundedness: number
+  answer_relevancy: number
+  context_precision: number
+  context_recall: number
+  refusal_accuracy: number
+  case_count: number
+  duration_ms: number
+  status: string
+  created_at: string
 }
 
 export interface EvaluationSetItem {

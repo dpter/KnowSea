@@ -1,204 +1,259 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { iconMap } from '@/data/menu'
+import { computed, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { evaluationApi, retrievalApi } from '@/api'
+import type {
+  EvalRunItem, EvaluationSetItem, RetrievalConfigItem, RetrievalDepth, SearchResult,
+} from '@/api/types'
 
-const kb = ref('客服 FAQ 库')
-const activeTab = ref('chunk')
+const loading = ref(false)
+const configs = ref<RetrievalConfigItem[]>([])
+const options = ref<RetrievalDepth[]>([])
+const sets = ref<EvaluationSetItem[]>([])
+const runs = ref<EvalRunItem[]>([])
 
-const chunkMode = ref('section')
-const chunkSize = ref(800)
-const overlap = ref(100)
-const regexPreset = ref('第N章')
-const customRegex = ref('^第[一二三四五六七八九十\\d]+章')
+const kbId = ref('')
+const draftDepth = ref<'fast' | 'standard' | 'deep'>('standard')
+const previewQuery = ref('工单超时如何升级处理？')
+const previewResult = ref<SearchResult | null>(null)
+const previewing = ref(false)
+const running = ref(false)
 
-const contextEnhance = ref(true)
-const contextTemplate = ref('文档：{doc_title}\n章节：{section_path}\n摘要：{section_summary}\n\n{chunk_content}')
+const current = computed(() => configs.value.find(c => c.kb_id === kbId.value))
+const selectedOption = computed(() => options.value.find(o => o.depth === draftDepth.value))
+const evalSet = computed(() => sets.value.find(s => s.kb_ids?.includes(kbId.value)) || sets.value[0])
+const changed = computed(() => !!current.value && current.value.depth !== draftDepth.value)
 
-const vectorWeight = ref(0.6)
-const topK = ref(8)
-const threshold = ref(0.62)
-const metadataFilter = ref('status = 生效 AND valid_to >= now()')
-
-const rerankEnabled = ref(true)
-const rerankModel = ref('bge-reranker-v2-m3')
-const keepCount = ref(8)
-
-const graphEnabled = ref(false)
-
-const sampleText = ref(`第1章 工单处理流程\n工单创建后需在 5 分钟内完成分派，分派至对应业务组后开始计时。处理人员应在响应前查看历史工单，避免重复询问用户已提供的信息。\n\n第2章 升级规则\n工单超时 30 分钟未响应自动升级至组长，60 分钟升级至主管。涉及生产停线的紧急工单，立即通知值班经理并在群内同步。\n\n第3章 关闭与复盘\n问题解决后由处理人填写处理结论并关闭工单，典型问题每周汇总进入知识库。`)
-
-const chunks = computed(() => {
-  if (chunkMode.value === 'section') {
-    return sampleText.value.split(/\n(?=第\d章)/).map(s => s.trim()).filter(Boolean)
+async function load() {
+  loading.value = true
+  try {
+    const [c, o, s] = await Promise.all([
+      retrievalApi.configs(), retrievalApi.depthOptions(), evaluationApi.listSets(),
+    ])
+    configs.value = c
+    options.value = o
+    sets.value = s
+    if (!kbId.value && c.length) selectKb(c[0].kb_id)
+    await loadRuns()
+  } catch (e: any) {
+    ElMessage.error(`加载配置失败：${e?.message || '未知错误'}`)
+  } finally {
+    loading.value = false
   }
-  if (chunkMode.value === 'regex') {
-    return sampleText.value.split(/\n\n+/).map(s => s.trim()).filter(Boolean)
-  }
-  const size = chunkSize.value || 800
-  const text = sampleText.value
-  const result: string[] = []
-  for (let i = 0; i < text.length; i += Math.max(1, size - overlap.value)) {
-    result.push(text.slice(i, i + size))
-    if (i + size >= text.length) break
-  }
-  return result
-})
-
-const bm25Weight = computed(() => Number((1 - vectorWeight.value).toFixed(2)))
-
-function save() {
-  ElMessage.success(`「${kb.value}」检索配置已保存，新版本已生成（演示）`)
 }
 
-function preview() {
-  ElMessage.info(`已重新预览：按当前规则生成 ${chunks.value.length} 个切片`)
+async function loadRuns() {
+  if (!evalSet.value) { runs.value = []; return }
+  runs.value = await evaluationApi.listRuns(evalSet.value.id)
 }
+
+function selectKb(id: string) {
+  kbId.value = id
+  draftDepth.value = (current.value?.depth || 'standard') as any
+  previewResult.value = null
+  loadRuns()
+}
+
+async function save() {
+  if (!changed.value) { ElMessage.info('档位没有变化'); return }
+  await ElMessageBox.confirm(
+    `把「${current.value?.kb_name}」的检索策略切到「${selectedOption.value?.label}」？保存后立即可用。`,
+    '保存检索策略', { type: 'warning' },
+  )
+  try {
+    const saved = await retrievalApi.saveConfig({ kb_id: kbId.value, depth: draftDepth.value })
+    const i = configs.value.findIndex(c => c.kb_id === kbId.value)
+    if (i >= 0) configs.value[i] = saved
+    ElMessage.success('已保存，立即生效')
+    await loadRuns()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败')
+  }
+}
+
+async function preview() {
+  if (!previewQuery.value.trim()) { ElMessage.warning('请输入试搜问题'); return }
+  previewing.value = true
+  try {
+    previewResult.value = await retrievalApi.preview({
+      kb_id: kbId.value, query: previewQuery.value, depth: draftDepth.value,
+    })
+  } catch (e: any) {
+    ElMessage.error(e?.message || '试搜失败')
+  } finally {
+    previewing.value = false
+  }
+}
+
+async function runEval() {
+  if (!evalSet.value) { ElMessage.warning('没有可用的评测集'); return }
+  running.value = true
+  try {
+    const run = await evaluationApi.run(evalSet.value.id, { depth: draftDepth.value })
+    await loadRuns()
+    ElMessage.success(`评测完成 · Recall@5 ${run.recall_at_5.toFixed(3)} · MRR ${run.mrr.toFixed(3)}`)
+  } catch (e: any) {
+    ElMessage.error(e?.message || '评测失败')
+  } finally {
+    running.value = false
+  }
+}
+
+function depthOf(run: EvalRunItem) {
+  return String(run.config_snapshot?.effective?.depth || run.config_snapshot?.depth || '—')
+}
+function labelOf(depth: string) {
+  return options.value.find(o => o.depth === depth)?.label || depth
+}
+function metric(v: number) { return Number(v || 0).toFixed(3) }
+
+onMounted(load)
 </script>
 
 <template>
-  <div class="retrieval-page">
+  <div class="page" v-loading="loading">
     <div class="page-heading">
       <div>
         <h1>检索配置</h1>
-        <p>按知识库配置切分、增强、召回与重排策略，修改后生成新配置版本并触发回归评测</p>
-      </div>
-      <div>
-        <el-button @click="preview">重新预览</el-button>
-        <el-button type="primary" @click="save">保存配置</el-button>
+        <p>按知识库选检索深度，不用手填正则、TopK 和阈值；先试搜检查命中，再用评测集验证效果。</p>
       </div>
     </div>
 
+    <el-alert type="info" :closable="false" show-icon
+      title="为什么没有切分正则和相似度阈值？"
+      description="这些参数由系统按档位管理，手动调它们的投入产出比很低。真正影响效果的是检索深度和评测反馈——试搜看命中、评测看指标。" />
+
     <el-card class="section-card" shadow="never">
-      <div class="config-kb-row">
-        <span>配置知识库</span>
-        <el-select v-model="kb" style="width:220px">
-          <el-option v-for="k in ['客服 FAQ 库', '工装设备库', '制度规范库', '产品手册库', 'HR 政策库']" :key="k" :label="k" :value="k" />
+      <template #header><span class="section-title">选择知识库</span></template>
+      <div class="kb-row">
+        <el-select :model-value="kbId" @update:model-value="selectKb" style="width: 260px">
+          <el-option v-for="c in configs" :key="c.kb_id" :label="c.kb_name" :value="c.kb_id" />
         </el-select>
-        <el-tag type="success" effect="light">当前生效版本：V7</el-tag>
-        <span class="config-meta">Embedding：bge-m3 · 切分版本：chunk-v4 · 最近更新：2026-12-11 09:12</span>
+        <el-tag v-if="current" size="small" effect="light" :type="current.configured ? 'success' : 'info'">
+          {{ current.configured ? '已配置' : '使用默认' }}
+        </el-tag>
+        <span v-if="current" class="muted">当前：{{ current.label }} · {{ current.top_k }} 条 / 召回 {{ current.recall_depth }} · {{ current.rerank_enabled ? '重排开' : '重排关' }}</span>
       </div>
     </el-card>
 
     <el-card class="section-card" shadow="never">
-      <el-tabs v-model="activeTab" tab-position="left" class="config-tabs">
-        <el-tab-pane name="chunk" label="切分策略">
-          <div class="tab-content">
-            <el-form label-position="top">
-              <el-form-item label="切分方式">
-                <el-radio-group v-model="chunkMode">
-                  <el-radio-button value="length">通用长度切分</el-radio-button>
-                  <el-radio-button value="section">章节结构化切分</el-radio-button>
-                  <el-radio-button value="regex">自定义正则规则</el-radio-button>
-                </el-radio-group>
-              </el-form-item>
-              <template v-if="chunkMode === 'length'">
-                <el-row :gutter="20">
-                  <el-col :span="8"><el-form-item label="切片长度（字符）"><el-input-number v-model="chunkSize" :min="100" :max="2000" style="width:100%" /></el-form-item></el-col>
-                  <el-col :span="8"><el-form-item label="重叠长度（字符）"><el-input-number v-model="overlap" :min="0" :max="500" style="width:100%" /></el-form-item></el-col>
-                </el-row>
-              </template>
-              <template v-else-if="chunkMode === 'regex'">
-                <el-form-item label="预置规则">
-                  <el-select v-model="regexPreset" style="width:280px">
-                    <el-option v-for="r in ['按换行', '章节号', '第N章', '自定义分隔符']" :key="r" :label="r" :value="r" />
-                  </el-select>
-                </el-form-item>
-                <el-form-item label="正则表达式">
-                  <el-input v-model="customRegex" />
-                </el-form-item>
-              </template>
-              <el-form-item label="示例文本（可直接编辑预览）">
-                <el-input v-model="sampleText" type="textarea" :rows="5" />
-              </el-form-item>
-            </el-form>
-            <div class="preview-title">
-              <span>实时预览 · 共 {{ chunks.length }} 个切片</span>
-              <el-button size="small" @click="preview">重新预览调试</el-button>
-            </div>
-            <div class="chunk-preview">
-              <div v-for="(c, i) in chunks" :key="i" class="chunk-card">
-                <div class="chunk-head"><el-tag size="small" type="primary" effect="light">切片 {{ i + 1 }}</el-tag><span>{{ c.length }} 字符</span></div>
-                <div class="chunk-content">{{ c }}</div>
-              </div>
-            </div>
+      <template #header><span class="section-title">检索深度</span></template>
+      <div class="depth-grid">
+        <div v-for="o in options" :key="o.depth" class="depth-card"
+          :class="{ active: draftDepth === o.depth }" @click="draftDepth = o.depth as any">
+          <div class="depth-head">
+            <span class="depth-name">{{ o.label }}</span>
+            <el-tag v-if="current?.depth === o.depth" size="small" type="success" effect="light">当前</el-tag>
           </div>
-        </el-tab-pane>
+          <p class="depth-desc">{{ o.description }}</p>
+          <div class="depth-params">
+            <span>返回 {{ o.top_k }} 条</span><span>召回 {{ o.recall_depth }} 条</span>
+            <span>{{ o.rerank_enabled ? '重排开' : '重排关' }}</span>
+          </div>
+        </div>
+      </div>
+      <div class="save-row">
+        <el-button type="primary" :disabled="!changed" @click="save">保存并生效</el-button>
+        <span v-if="changed" class="warn">有未保存的变更</span>
+        <span v-else class="muted">与当前配置一致</span>
+      </div>
+    </el-card>
 
-        <el-tab-pane name="context" label="上下文增强">
-          <div class="tab-content narrow">
-            <el-form label-position="top">
-              <el-form-item label="启用上下文增强">
-                <el-switch v-model="contextEnhance" />
-                <div class="field-tip">给切片补充所属文档标题、章节路径与摘要，避免单段语义残缺</div>
-              </el-form-item>
-              <el-form-item label="增强模板">
-                <el-input v-model="contextTemplate" type="textarea" :rows="8" :disabled="!contextEnhance" />
-              </el-form-item>
-              <div class="template-vars">
-                可用变量：
-                <el-tag v-for="v in ['{doc_title}', '{section_path}', '{section_summary}', '{chunk_content}']" :key="v" size="small" effect="plain">{{ v }}</el-tag>
-              </div>
-            </el-form>
-            <el-alert type="info" :closable="false" title="版本说明"
-              description="修改增强模板会生成新的切分版本，已有切片保留旧版本可回溯，建议先在小范围知识库验证效果。" />
+    <el-card class="section-card" shadow="never">
+      <template #header>
+        <div class="card-head">
+          <span class="section-title">试搜检查</span>
+          <span class="card-tip">按草稿档位真实检索，不调大模型</span>
+        </div>
+      </template>
+      <div class="preview-input">
+        <el-input v-model="previewQuery" placeholder="输入一个问题看检索命中" @keyup.enter="preview" />
+        <el-button type="primary" :loading="previewing" @click="preview">试搜</el-button>
+      </div>
+      <template v-if="previewResult">
+        <div class="preview-meta">
+          命中 {{ previewResult.total }} 条 · 耗时 {{ previewResult.took_ms }}ms ·
+          通道：{{ (previewResult.routes || []).map(r => r.name).join(' / ') || '—' }} ·
+          重排{{ previewResult.rerank_applied ? '已应用' : '未应用' }}
+        </div>
+        <div v-for="(c, i) in previewResult.chunks" :key="c.chunk_id" class="hit">
+          <div class="hit-head">
+            <span class="rank">{{ i + 1 }}</span>
+            <span class="hit-title">{{ c.document_title }}</span>
+            <span v-if="c.page_no" class="muted">P{{ c.page_no }}</span>
+            <el-tag size="small" effect="plain" v-for="r in c.routes" :key="r">{{ r }}</el-tag>
           </div>
-        </el-tab-pane>
+          <div class="hit-content">{{ c.content }}</div>
+          <div v-if="c.retrieval_note" class="hit-note">检索说明：{{ c.retrieval_note }}</div>
+        </div>
+        <div v-if="!previewResult.chunks.length" class="empty">没有命中，试试换一个问题或更深的档位</div>
+      </template>
+      <div v-else class="empty">输入问题并点"试搜"，查看实际会进入答案的证据</div>
+    </el-card>
 
-        <el-tab-pane name="recall" label="召回配置">
-          <div class="tab-content narrow">
-            <el-form label-position="top">
-              <el-form-item :label="`向量权重 ${vectorWeight.toFixed(2)} / BM25 权重 ${bm25Weight.toFixed(2)}`">
-                <el-slider v-model="vectorWeight" :min="0" :max="1" :step="0.05" show-input />
-              </el-form-item>
-              <el-row :gutter="20">
-                <el-col :span="12"><el-form-item label="Top-K"><el-input-number v-model="topK" :min="1" :max="50" style="width:100%" /></el-form-item></el-col>
-                <el-col :span="12"><el-form-item label="相似度阈值"><el-input-number v-model="threshold" :min="0" :max="1" :step="0.01" style="width:100%" /></el-form-item></el-col>
-              </el-row>
-              <el-form-item label="元数据过滤条件">
-                <el-input v-model="metadataFilter" />
-                <div class="field-tip">检索期按状态、有效期、密级与部门过滤，过期文档自动降权</div>
-              </el-form-item>
-              <el-form-item label="查询改写与扩召回">
-                <el-switch v-model="contextEnhance" />
-                <div class="field-tip">同义扩展、指代消解、多问题拆分；已接入术语词典 126 条</div>
-              </el-form-item>
-            </el-form>
+    <el-card class="section-card" shadow="never">
+      <template #header>
+        <div class="card-head">
+          <span class="section-title">评测验证</span>
+          <div class="card-actions">
+            <span class="muted" v-if="evalSet">当前评测集：{{ evalSet.name }}</span>
+            <el-button size="small" type="primary" :loading="running" @click="runEval">用「{{ selectedOption?.label }}」档跑评测</el-button>
           </div>
-        </el-tab-pane>
-
-        <el-tab-pane name="rerank" label="重排配置">
-          <div class="tab-content narrow">
-            <el-form label-position="top">
-              <el-form-item label="启用 Cross-Encoder 重排">
-                <el-switch v-model="rerankEnabled" />
-              </el-form-item>
-              <el-form-item label="重排模型">
-                <el-select v-model="rerankModel" style="width:100%" :disabled="!rerankEnabled">
-                  <el-option v-for="m in ['bge-reranker-v2-m3', 'mxbai-rerank-large', 'cohere-rerank-3.5']" :key="m" :label="m" :value="m" />
-                </el-select>
-              </el-form-item>
-              <el-form-item label="重排后保留数量">
-                <el-input-number v-model="keepCount" :min="1" :max="20" style="width:100%" :disabled="!rerankEnabled" />
-              </el-form-item>
-            </el-form>
-            <el-alert type="success" :closable="false" title="效果数据"
-              description="在当前知识库黄金集上，开启重排后 Recall@5 由 89.7% 提升至 92.4%，平均增加 180ms 时延。" />
-          </div>
-        </el-tab-pane>
-
-        <el-tab-pane name="graph" label="图谱增强">
-          <div class="tab-content narrow">
-            <el-form label-position="top">
-              <el-form-item label="启用图谱增强层">
-                <el-switch v-model="graphEnabled" />
-              </el-form-item>
-            </el-form>
-            <el-alert type="warning" :closable="false" title="V1.5 后置能力"
-              description="图谱增强不作为 V1 独立模块。仅当评测数据显示多跳 / 关系密集问题占比显著时，才作为检索配置中的可选增强层叠加。" />
-          </div>
-        </el-tab-pane>
-      </el-tabs>
+        </div>
+      </template>
+      <el-table :data="runs" size="small" border>
+        <el-table-column label="时间" width="170">
+          <template #default="{ row }">{{ String(row.created_at).replace('T', ' ').slice(0, 19) }}</template>
+        </el-table-column>
+        <el-table-column label="档位" width="100">
+          <template #default="{ row }"><el-tag size="small" effect="light">{{ labelOf(depthOf(row)) }}</el-tag></template>
+        </el-table-column>
+        <el-table-column label="Recall@5" width="110">
+          <template #default="{ row }">{{ metric(row.recall_at_5) }}</template>
+        </el-table-column>
+        <el-table-column label="MRR" width="90">
+          <template #default="{ row }">{{ metric(row.mrr) }}</template>
+        </el-table-column>
+        <el-table-column label="命中率" width="100">
+          <template #default="{ row }">{{ metric(row.hit_rate) }}</template>
+        </el-table-column>
+        <el-table-column label="忠实度" width="100">
+          <template #default="{ row }">{{ metric(row.groundedness) }}</template>
+        </el-table-column>
+        <el-table-column label="拒答准确率" width="120">
+          <template #default="{ row }">{{ metric(row.refusal_accuracy) }}</template>
+        </el-table-column>
+        <el-table-column label="用例数" width="90">
+          <template #default="{ row }">{{ row.case_count }}</template>
+        </el-table-column>
+      </el-table>
+      <div v-if="!runs.length" class="empty">还没有评测结果。点右上角按钮跑一次，之后每次改档位都能对比指标。</div>
     </el-card>
   </div>
 </template>
+
+<style scoped>
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.card-actions { display: flex; align-items: center; gap: 12px; }
+.card-tip { font-size: 12px; color: var(--el-text-color-secondary); }
+.kb-row { display: flex; align-items: center; gap: 12px; }
+.depth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+.depth-card { border: 1px solid var(--el-border-color-light); border-radius: 10px; padding: 14px; cursor: pointer; background: var(--el-bg-color); }
+.depth-card.active { border-color: var(--el-color-primary); }
+.depth-head { display: flex; justify-content: space-between; align-items: center; }
+.depth-name { font-size: 14px; font-weight: 500; }
+.depth-desc { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6; min-height: 38px; }
+.depth-params { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--el-text-color-secondary); }
+.save-row { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.preview-input { display: flex; gap: 10px; margin-bottom: 12px; }
+.preview-meta { font-size: 12px; color: var(--el-text-color-secondary); margin-bottom: 10px; }
+.hit { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.hit-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+.rank { font-size: 12px; color: var(--el-text-color-secondary); }
+.hit-title { font-size: 13px; font-weight: 500; }
+.hit-content { font-size: 12px; line-height: 1.6; }
+.hit-note { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 6px; }
+.empty { color: var(--el-text-color-placeholder); font-size: 13px; padding: 16px 0; text-align: center; }
+.muted { font-size: 12px; color: var(--el-text-color-secondary); }
+.warn { font-size: 12px; color: var(--el-color-warning); }
+</style>

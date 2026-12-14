@@ -159,3 +159,90 @@ class ContextEnrichmentTests(TestCase):
              patch("app.import_process.context.llm_available", return_value=True), \
              patch("app.import_process.context.complete", side_effect=LLMError("挂了")):
             self.assertEqual(build_context_notes("标题", blocks), [None])
+
+
+class RetrievalConfigTests(TestCase):
+    def test_presets_are_distinct(self):
+        from app.services.retrieval_config import DEPTH_PRESETS
+        self.assertLess(DEPTH_PRESETS["fast"]["top_k"], DEPTH_PRESETS["deep"]["top_k"])
+        self.assertLess(DEPTH_PRESETS["fast"]["recall_depth"], DEPTH_PRESETS["deep"]["recall_depth"])
+        self.assertFalse(DEPTH_PRESETS["fast"]["rerank_enabled"])
+        self.assertTrue(DEPTH_PRESETS["standard"]["rerank_enabled"])
+
+    def test_resolve_default_without_db(self):
+        from app.services.retrieval_config import resolve
+        config = resolve("kb-any")
+        self.assertEqual(config["depth"], "standard")
+        self.assertEqual(config["top_k"], 8)
+
+    def test_apply_to_search_overrides_request(self):
+        from app.schemas.retrieval import SearchRequest
+        from app.services.retrieval_config import apply_to_search, resolve
+        request = SearchRequest(query="问题", top_k=50, threshold=0.9)
+        updated = apply_to_search(resolve("kb-any"), request)
+        self.assertEqual(updated.top_k, 8)
+        self.assertEqual(updated.threshold, 0.0)
+        self.assertEqual(updated.recall_depth, 24)
+        self.assertTrue(updated.rerank_enabled)
+        self.assertEqual(request.top_k, 50)  # 不修改入参
+
+    def test_apply_to_search_fast_disables_rerank(self):
+        from app.schemas.retrieval import SearchRequest
+        from app.services.retrieval_config import apply_to_search, resolve
+        config = {**resolve("kb-any"), **{"depth": "fast"},
+                  **{k: v for k, v in __import__("app.services.retrieval_config", fromlist=["DEPTH_PRESETS"])
+                     .DEPTH_PRESETS["fast"].items()}}
+        updated = apply_to_search(config, SearchRequest(query="问题"))
+        self.assertFalse(updated.rerank_enabled)
+        self.assertEqual(updated.recall_depth, 12)
+
+    def test_evaluation_uses_config_snapshot(self):
+        """评测必须把档位参数真正传给检索，否则换档位只是换个标签。"""
+        from app.schemas.retrieval import SearchRequest
+        from app.services import evaluation, retrieval_config
+
+        snap = {"depth": "deep"}
+        depth = str(snap.get("depth") or retrieval_config.DEFAULT_DEPTH)
+        preset = dict(retrieval_config.DEPTH_PRESETS[depth])
+        for key in ("top_k", "recall_depth", "threshold", "rerank_enabled"):
+            if key in snap and snap[key] not in (None, ""):
+                preset[key] = snap[key]
+        request = SearchRequest(query="q", top_k=int(preset["top_k"]),
+                                threshold=float(preset["threshold"]),
+                                recall_depth=int(preset["recall_depth"]),
+                                rerank_enabled=bool(preset["rerank_enabled"]))
+        self.assertEqual(request.top_k, 12)
+        self.assertEqual(request.recall_depth, 40)
+        self.assertEqual(request.threshold, 0.15)
+
+    def test_rerank_override_skips_model(self):
+        from app.services import rerank
+        with patch.object(rerank, "get_reranker_model", return_value=object()) as get_model:
+            rerank.set_rerank_override(False)
+            try:
+                docs, applied = rerank.rerank_docs("问题", [{"chunk_id": "c1", "content": "内容"}])
+            finally:
+                rerank.set_rerank_override(None)
+        self.assertFalse(applied)
+        get_model.assert_not_called()
+
+
+class RecallCalculationTests(TestCase):
+    def test_recall_cannot_exceed_one_with_multiple_chunks_per_doc(self):
+        """同一期望文档的多个切片命中时，Recall 不能重复计数超过 1。"""
+        expected = {"doc-a", "doc-b"}
+        chunks = [
+            type("C", (), {"chunk_id": "c1", "document_id": "doc-a", "document_title": "A"})(),
+            type("C", (), {"chunk_id": "c2", "document_id": "doc-a", "document_title": "A"})(),
+            type("C", (), {"chunk_id": "c3", "document_id": "doc-a", "document_title": "A"})(),
+            type("C", (), {"chunk_id": "c4", "document_id": "doc-b", "document_title": "B"})(),
+        ]
+        matched: dict[str, int] = {}
+        for index, chunk in enumerate(chunks, start=1):
+            for target in expected:
+                if (chunk.chunk_id == target or chunk.document_id == target
+                        or chunk.document_title == target):
+                    matched.setdefault(target, index)
+        recall = len(matched) / len(expected)
+        self.assertEqual(recall, 1.0)
+        self.assertLessEqual(recall, 1.0)

@@ -71,9 +71,10 @@ class DocumentOut(ORMModel, DocumentBase):
     id: str
     kb_id: str
     status: str
-    content_hash: Optional[str]
-    file_size: int = 0
-    chunk_count: int
+    content_hash: Optional[str] = None
+    # 历史记录可能为 NULL，容忍后管理页才能列出完整历史
+    file_size: Optional[int] = 0
+    chunk_count: int = 0
     created_at: datetime
     updated_at: datetime
 

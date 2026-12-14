@@ -2,9 +2,9 @@
 
 import { del, get, patch, post, postForm, put } from './client'
 import type {
-  ChatResult, DocumentItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
+  ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, EvalRunItem, DocumentUploadResponse, EvaluationSetItem, FeedbackItem,
   IngestJob, InstanceTestResult, KnowledgeBase, ModelChange, ModelInstance, ModelProvider, ModelRoute,
-  Page, RecentUpload, SearchResult, UploadCapabilities,
+  Page, RecentUpload, RetrievalConfigItem, RetrievalDepth, SearchResult, UploadCapabilities,
 } from './types'
 
 export const knowledgeApi = {
@@ -29,6 +29,12 @@ export const documentApi = {
   getJob: (jobId: string) => get<IngestJob>(`/jobs/${jobId}`),
   recentUploads: (params?: { kb_id?: string; limit?: number }) =>
     get<RecentUpload[]>('/documents/recent', params),
+  chunks: (params?: { keyword?: string; kb_id?: string; document_id?: string; vector_status?: string; page?: number; size?: number }) =>
+    get<Page<ChunkItem>>('/documents/chunks', params),
+  chunkStats: () => get<ChunkStats>('/documents/chunks/stats'),
+  manage: (params?: { keyword?: string; kb_id?: string; status?: string; page?: number; size?: number }) =>
+    get<Page<DocumentItem>>('/documents/manage', params),
+  manageStats: () => get<DocumentStats>('/documents/manage/stats'),
 }
 
 export const modelsApi = {
@@ -60,6 +66,12 @@ export const retrievalApi = {
     threshold?: number
     mode?: 'vector' | 'bm25' | 'hybrid'
   }) => post<SearchResult>('/retrieval/search', body),
+  configs: () => get<RetrievalConfigItem[]>('/retrieval/config'),
+  depthOptions: () => get<RetrievalDepth[]>('/retrieval/config/options'),
+  saveConfig: (body: { kb_id: string; depth: string; top_k?: number; recall_depth?: number; rerank_enabled?: boolean; threshold?: number }) =>
+    put<RetrievalConfigItem>('/retrieval/config', body),
+  preview: (body: { kb_id: string; query: string; depth?: string }) =>
+    post<SearchResult>('/retrieval/config/preview', body),
 }
 
 export const chatApi = {
@@ -89,4 +101,7 @@ export const chatApi = {
 
 export const evaluationApi = {
   listSets: () => get<EvaluationSetItem[]>('/evaluation-sets'),
+  listRuns: (setId?: string) => get<EvalRunItem[]>('/evaluation-sets/runs', setId ? { set_id: setId } : undefined),
+  run: (setId: string, config: Record<string, any>) =>
+    post<EvalRunItem>('/evaluation-sets/runs', { set_id: setId, config_snapshot: config }),
 }

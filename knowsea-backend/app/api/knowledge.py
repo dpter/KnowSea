@@ -4,11 +4,12 @@
 """
 
 import logging
+from datetime import date, timedelta
 from pathlib import PurePosixPath
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -41,6 +42,8 @@ from app.services.ingest import enqueue, process_document
 kb_router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
 doc_router = APIRouter(prefix="/documents", tags=["documents"])
 job_router = APIRouter(prefix="/jobs", tags=["jobs"])
+# 静态路径必须在 doc_router 的 /{document_id} 之前注册，否则会被动态路由吃掉
+chunk_router = APIRouter(prefix="/documents", tags=["documents"])
 
 logger = logging.getLogger("knowsea.knowledge")
 
@@ -501,3 +504,128 @@ def retry_job(
     db.refresh(job)
     background_tasks.add_task(process_document, job.id, job.document_id)
     return JobOut.model_validate(job)
+
+
+# ---------- 全局切片管理 ----------
+
+@chunk_router.get("/chunks", summary="全局切片列表")
+def list_all_chunks(
+    keyword: Optional[str] = None,
+    kb_id: Optional[str] = None,
+    document_id: Optional[str] = None,
+    vector_status: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    """跨文档查看切片；权限在 SQL 层下推，越权切片不会进入结果。"""
+    stmt = select(Chunk, Document.title, KnowledgeBase.name).join(
+        Document, Chunk.document_id == Document.id).join(
+        KnowledgeBase, Chunk.kb_id == KnowledgeBase.id)
+
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Chunk.kb_id.in_(scope.kb_ids or [""]))
+    if keyword:
+        stmt = stmt.where(Chunk.content.contains(keyword))
+    if kb_id:
+        stmt = stmt.where(Chunk.kb_id == kb_id)
+    if document_id:
+        stmt = stmt.where(Chunk.document_id == document_id)
+    if vector_status:
+        stmt = stmt.where(Chunk.vector_status == vector_status)
+
+    total = len(db.scalars(stmt).all())
+    rows = db.execute(stmt.order_by(Chunk.created_at.desc(), Chunk.id)
+                      .offset((page - 1) * size).limit(size)).all()
+    items = []
+    for chunk, doc_title, kb_name in rows:
+        out = _chunk_out(chunk).model_dump()
+        out["document_title"] = doc_title
+        out["kb_name"] = kb_name
+        items.append(out)
+    return Page(items=items, total=total, page=page, size=size)
+
+
+@chunk_router.get("/chunks/stats", summary="切片统计")
+def chunk_stats(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    stmt = select(Chunk)
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Chunk.kb_id.in_(scope.kb_ids or [""]))
+    rows = db.scalars(stmt).all()
+    ready = [c for c in rows if c.vector_status == "ready"]
+    return {
+        "total": len(rows),
+        "ready": len(ready),
+        "failed": sum(1 for c in rows if c.vector_status == "failed"),
+        "pending": sum(1 for c in rows if c.vector_status == "pending"),
+        "low_quality": sum(1 for c in ready if c.quality_score > 0 and c.quality_score < 0.5),
+        "never_hit": sum(1 for c in ready if c.hit_count == 0),
+        "avg_quality": round(sum(c.quality_score for c in ready) / len(ready), 3) if ready else 0.0,
+    }
+
+
+# ---------- 全局文档管理 ----------
+
+@chunk_router.get("/manage", summary="全局文档列表")
+def list_all_documents(
+    keyword: Optional[str] = None,
+    kb_id: Optional[str] = None,
+    status: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    """跨库文档列表；权限在 SQL 层下推，密级按用户可见范围过滤。"""
+    stmt = select(Document, KnowledgeBase.name).join(
+        KnowledgeBase, Document.kb_id == KnowledgeBase.id)
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    if scope.security_levels is not None and not scope.is_admin:
+        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
+    if scope.departments is not None and not scope.is_admin:
+        stmt = stmt.where(Document.department.in_(scope.departments or [""]))
+    if keyword:
+        stmt = stmt.where(or_(Document.title.contains(keyword),
+                              Document.uploader.contains(keyword)))
+    if kb_id:
+        stmt = stmt.where(Document.kb_id == kb_id)
+    if status:
+        stmt = stmt.where(Document.status == status)
+
+    total = len(db.scalars(stmt).all())
+    rows = db.execute(stmt.order_by(Document.updated_at.desc(), Document.id)
+                      .offset((page - 1) * size).limit(size)).all()
+    items = []
+    for doc, kb_name in rows:
+        out = DocumentOut.model_validate(doc).model_dump()
+        out["kb_name"] = kb_name
+        items.append(out)
+    return Page(items=items, total=total, page=page, size=size)
+
+
+@chunk_router.get("/manage/stats", summary="文档统计")
+def document_stats(
+    db: Session = Depends(get_db),
+    scope: AccessScope = Depends(current_scope),
+):
+    stmt = select(Document)
+    if scope.kb_ids is not None and not scope.is_admin:
+        stmt = stmt.where(Document.kb_id.in_(scope.kb_ids or [""]))
+    if scope.security_levels is not None and not scope.is_admin:
+        stmt = stmt.where(Document.security_level.in_(scope.security_levels or [""]))
+    rows = db.scalars(stmt).all()
+    today = date.today().isoformat()
+    soon = (date.today() + timedelta(days=30)).isoformat()
+    return {
+        "total": len(rows),
+        "ready": sum(1 for d in rows if d.status == "ready"),
+        "draft": sum(1 for d in rows if d.status in ("uploaded", "parsed", "chunking")),
+        "expiring": sum(1 for d in rows if d.valid_to and today <= d.valid_to <= soon),
+        "expired": sum(1 for d in rows if d.valid_to and d.valid_to < today),
+        "total_chunks": sum(d.chunk_count or 0 for d in rows),
+    }

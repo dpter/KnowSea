@@ -28,7 +28,7 @@ from app.integrations.vectorstores import get_vector_store
 from app.integrations.vectorstores.base import ScoredChunk
 from app.integrations.vectorstores.keyword import KeywordVectorStore
 from app.schemas.retrieval import RetrievedChunk, RouteStat, SearchRequest, SearchResponse
-from app.services.rerank import reciprocal_rank_fusion, rerank_docs
+from app.services.rerank import reciprocal_rank_fusion, rerank_docs, set_rerank_override
 
 logger = logging.getLogger("knowsea.retrieval")
 
@@ -94,7 +94,8 @@ class RetrievalService:
         access: AccessScope | None = None,
     ) -> SearchResponse:
         store = get_vector_store()
-        depth = max(request.top_k * settings.recall_depth_multiplier, request.top_k)
+        depth = (request.recall_depth
+                 or max(request.top_k * settings.recall_depth_multiplier, request.top_k))
 
         # 权限裁剪必须先于召回：用户可见范围与请求范围求交集
         kb_ids = request.knowledge_base_ids or None
@@ -209,7 +210,11 @@ class RetrievalService:
             fused = reciprocal_rank_fusion(groups, k=settings.rrf_k)
             by_id = {c.chunk_id: c for c in candidates}
 
-            reranked, rerank_applied = rerank_docs(request.query, fused)
+            set_rerank_override(request.rerank_enabled)
+            try:
+                reranked, rerank_applied = rerank_docs(request.query, fused)
+            finally:
+                set_rerank_override(None)
             ordered_ids = [str(doc["chunk_id"]) for doc in reranked if str(doc.get("chunk_id")) in by_id]
             rrf_of = {str(doc["chunk_id"]): doc.get("rrf_score") for doc in fused}
             rerank_of = {str(doc["chunk_id"]): doc.get("rerank_score") for doc in reranked}
