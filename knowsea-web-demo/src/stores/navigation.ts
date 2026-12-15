@@ -12,6 +12,7 @@ export function allowed(path: string) {
   if (path.startsWith('/system/permissions/')) return auth.isAdmin.value || hasResource('manage')
   if (path.startsWith('/system/audit/')) return can('audit')
   if (path === '/model/models/billing') return can('billing')
+  if (path === '/model/models/vectorstore') return can('vectors')
   if (path.startsWith('/model/models/')) return can('models')
   if (path === '/data/sources/upload') return hasResource('edit')
   if (path.startsWith('/data/sources/')) return hasResource('connectors')

@@ -568,6 +568,16 @@ class TaskAuthority(Base):
     action: Mapped[str] = mapped_column(String(32))
 
 
+class ModelTuning(TimestampMixin, Base):
+    """在线调整推理批次和重排策略，不替换底层权重和已有索引。"""
+    __tablename__ = "model_tuning"
+    __table_args__ = TABLE_OPTIONS
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    batch_size: Mapped[int] = mapped_column(Integer)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
 class TokenRate(TimestampMixin, Base):
     __tablename__ = 'token_rates'
     __table_args__ = TABLE_OPTIONS
@@ -587,3 +597,38 @@ class AnswerUsage(Base):
     input_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(16, 6))
     output_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(16, 6))
     cost: Mapped[Optional[Decimal]] = mapped_column(Numeric(26, 12))
+
+
+class RetrievalProfile(TimestampMixin, Base):
+    __tablename__ = 'retrieval_profiles'
+    __table_args__ = TABLE_OPTIONS
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    folder: Mapped[str] = mapped_column(String(120))
+    dimension: Mapped[Optional[int]] = mapped_column(Integer)
+
+
+class RetrievalBinding(Base):
+    """同一行同时绑定向量空间和物理集合；所有写入路径在提交前核对。"""
+    __tablename__ = 'retrieval_bindings'
+    __table_args__ = TABLE_OPTIONS
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    profile: Mapped[str] = mapped_column(String(64), default='default')
+    collection: Mapped[Optional[str]] = mapped_column(String(255))
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class IndexRun(TimestampMixin, Base):
+    __tablename__ = 'index_runs'
+    __table_args__ = TABLE_OPTIONS
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    collection: Mapped[str] = mapped_column(String(255), unique=True)
+    profile: Mapped[str] = mapped_column(String(64))
+    requested_by: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    execution_id: Mapped[str] = mapped_column(String(64))
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    written: Mapped[int] = mapped_column(Integer, default=0)
+    message: Mapped[Optional[str]] = mapped_column(String(200))

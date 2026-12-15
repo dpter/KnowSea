@@ -27,6 +27,8 @@ from app.db.models import Chunk, Document
 from app.db.publication import published_chunk
 from app.integrations.vectorstores.base import ScoredChunk, VectorStore
 from app.lm.embedding import generate_embeddings, generate_query_embedding
+from app.services import profiles
+from app.services.model_tuning import embedding_batch
 
 logger = logging.getLogger("knowsea.milvus")
 
@@ -45,7 +47,9 @@ class MilvusVectorStore(VectorStore):
         host: str = "localhost",
         port: int = 19530,
         collection: str = "knowsea_chunks",
+        profile=None,
     ) -> None:
+        self.profile = profile
         self.host = host
         self.port = port
         self.collection = collection
@@ -55,14 +59,14 @@ class MilvusVectorStore(VectorStore):
         # 每次检索使用独立的 store；过滤补查时复用该次查询向量。
         self._last_query: tuple[str, dict[str, Any]] | None = None
 
-    def _connect(self) -> Any:
+    def _connect(self, timeout=None) -> Any:
         if self._client is not None:
             return self._client
         try:
             from pymilvus import MilvusClient
         except ImportError as exc:
             raise RuntimeError("使用 Milvus 需要先安装：pip install pymilvus") from exc
-        self._client = MilvusClient(uri=f"http://{self.host}:{self.port}", timeout=settings.milvus_timeout)
+        self._client = MilvusClient(uri=f"http://{self.host}:{self.port}", timeout=timeout or settings.milvus_timeout)
         return self._client
 
     # ---------- 集合结构 ----------
@@ -249,7 +253,11 @@ class MilvusVectorStore(VectorStore):
             return {}
 
         cached = self._last_query
-        query_vector = cached[1] if cached and cached[0] == query else generate_query_embedding(query)
+        try:
+            query_vector = cached[1] if cached and cached[0] == query else profiles.query(self.profile, query, generate_query_embedding)
+        except Exception:
+            logger.warning("当前向量档案推理失败，改用关键词召回")
+            return {}
         if not query_vector or not query_vector.get("dense"):
             logger.info("查询向量不可用，Milvus 返回空结果")
             return {}
@@ -324,12 +332,16 @@ class MilvusVectorStore(VectorStore):
 
     def rebuild_from_db(self, db: Session) -> int:
         """从业务库切片重建 Milvus 索引（复用同一套 Embedding，含稀疏向量）。"""
+        profile = profiles.active(db)
+        if self.collection != profile.collection or (self.profile and self.profile != profile):
+            raise ValueError("禁止向非当前绑定集合回填，请使用向量库管理的影子重建")
+        profiles.note_write(db, profile)
         chunks = db.scalars(select(Chunk).join(Document).where(published_chunk())).all()
         total = 0
-        batch_size = 5
+        batch_size = embedding_batch(db)
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start:start + batch_size]
-            embeddings = generate_embeddings([c.search_text or c.content for c in batch])
+            embeddings = profiles.docs(profile, [c.search_text or c.content for c in batch], generate_embeddings)
             if not embeddings:
                 logger.warning("Embedding 不可用，重建索引跳过 %d 条", len(batch))
                 continue

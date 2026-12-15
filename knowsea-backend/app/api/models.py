@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import math
 import time
-from typing import Optional
+from typing import Annotated, Literal, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, Query
@@ -17,12 +18,16 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_scope, permission
 from app.core.auth import AccessScope
+from app.core.config import settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.core.secrets import encrypt
 from app.core.utils import new_id
 from app.db.base import get_db
-from app.db.models import ModelChangeLog, ModelInstance, ModelProvider, ModelRoute
-from app.lm import registry
+from app.db.models import ModelChangeLog, ModelInstance, ModelProvider, ModelRoute, ModelTuning
+from app.lm import embedding, registry
+from app.services import profiles, rerank
+from app.db.models import IndexRun, RetrievalProfile
+from app.services.model_tuning import embedding_batch, rerank_policy
 from app.services.access import require
 
 
@@ -374,3 +379,156 @@ def list_changes(limit: int = Query(20, ge=1, le=100), db: Session = Depends(get
         "action": r.action, "target": r.target, "detail": r.detail,
         "operator": r.operator, "created_at": r.created_at,
     } for r in rows]
+
+
+RetrievalKind = Literal["embedding", "rerank"]
+
+
+class TuningPayload(BaseModel):
+    batch_size: int = Field(ge=1, le=128, strict=True)
+    enabled: bool = True
+
+
+class InferencePayload(BaseModel):
+    profile: str | None = Field(None, min_length=1, max_length=64)
+    query: str = Field(min_length=1, max_length=512, pattern=r"\S")
+    passages: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]] = Field(default_factory=list, max_length=8)
+
+
+def _runtime(db: Session, kind: RetrievalKind) -> dict:
+    row = db.get(ModelTuning, kind)
+    profile = profiles.active(db, kind)
+    if kind == "embedding":
+        state, device = embedding.runtime_status(), settings.bge_device
+        enabled, batch_size = True, embedding_batch(db)
+    else:
+        state, device = rerank.runtime_status(), settings.bge_reranker_device
+        enabled, batch_size = rerank_policy(db)
+    default = profiles.active(db, kind, 'default')
+    options = [dict(id=default.id, name=default.name, dimension=default.dimension)]
+    options.extend(dict(id=p.id, name=p.name, dimension=p.dimension) for p in db.scalars(
+        select(RetrievalProfile).filter_by(kind=kind).order_by(RetrievalProfile.created_at)))
+    if profile.folder and state != 'disabled':
+        state = 'configured'
+    return {
+        "kind": kind, "model": profile.name, "profile": profile.id, "profiles": options,
+        "device": device or "cpu", "state": state, "enabled": enabled, "batch_size": batch_size,
+        "dimension": profile.dimension,
+        "vector_store": settings.vector_store, "hybrid": settings.milvus_hybrid,
+        "updated_by": row.updated_by if row else None, "updated_at": row.updated_at if row else None,
+    }
+
+
+@router.get("/runtime/{kind}", summary="当前进程的检索模型加载状态与全局推理策略")
+def get_runtime(kind: RetrievalKind, db: Session = Depends(get_db), scope: AccessScope = Depends(permission("models"))):
+    return _runtime(db, kind)
+
+
+@router.put("/runtime/{kind}", summary="调整推理策略，不更换模型权重")
+def set_runtime(kind: RetrievalKind, payload: TuningPayload, db: Session = Depends(get_db),
+                scope: AccessScope = Depends(permission("models"))):
+    if kind == "embedding" and (not payload.enabled or payload.batch_size > 32):
+        raise BadRequestError("Embedding 不可停用，文档推理批次限制为 1～32")
+    if kind == "rerank" and payload.enabled and not settings.rerank_enabled:
+        raise ConflictError("部署配置 RERANK_ENABLED 已关闭，不能在线启用重排")
+    db.merge(ModelTuning(kind=kind, updated_by=scope.username or scope.user_id, **payload.model_dump()))
+    _log(db, scope, "update", f"runtime:{kind}", detail=payload.model_dump())
+    db.commit()
+    return _runtime(db, kind)
+
+
+def _check_embedding(query: str, profile) -> dict:
+    vector = profiles.query(profile, query, embedding.generate_query_embedding)
+    if not vector:
+        return dict(ok=False, message="无法生成查询向量，请检查模型依赖与服务日志")
+    dense, sparse = vector["dense"], vector.get("sparse") or {}
+    if len(dense) != profile.dimension or not any(dense) or not all(map(math.isfinite, dense)):
+        return dict(ok=False, dimension=len(dense), message="向量无效或维度与模型档案不一致，请检查模型和索引")
+    if settings.vector_store == "milvus" and settings.milvus_hybrid and (not sparse or not all(map(math.isfinite, sparse.values()))):
+        return dict(ok=False, message="混合检索所需的稀疏向量缺失或无效")
+    return dict(ok=True, dimension=len(dense), sparse_terms=len(sparse), message="查询向量检测通过，未读写索引")
+
+
+@router.post("/runtime/{kind}/test", summary="实际运行检索模型，不记录输入文本")
+def test_runtime(kind: RetrievalKind, payload: InferencePayload, db: Session = Depends(get_db),
+                 scope: AccessScope = Depends(permission("models"))):
+    if kind == "rerank":
+        if not payload.passages:
+            raise BadRequestError("需要 1～8 条候选文本，每条 1～2000 字")
+        enabled, batch_size = rerank_policy(db)
+        if not enabled:
+            raise ConflictError("重排已关闭，请先启用")
+    profile = profiles.active(db, kind, payload.profile)
+    db.commit()  # 推理期间不占用数据库连接
+    start = time.perf_counter()
+    try:
+        if kind == "embedding":
+            result = _check_embedding(payload.query.strip(), profile)
+        else:
+            scores = rerank.score_passages(payload.query.strip(), payload.passages, batch_size, profile)
+            result = dict(ok=bool(scores), scores=scores, message="重排打分完成" if scores else "重排模型未能加载")
+    except Exception:
+        result = dict(ok=False, message="模型推理失败或输出无效，请检查依赖与服务日志")
+    result["latency_ms"] = round((time.perf_counter() - start) * 1000)
+    _log(db, scope, "test", f"runtime:{kind}", detail=dict(profile=profile.id, ok=result["ok"], latency_ms=result["latency_ms"]))
+    db.commit()
+    return result
+
+
+class ProfilePayload(BaseModel):
+    name: str = Field(min_length=1, max_length=80, pattern=r'\S')
+    folder: str = Field(pattern=r'^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,119}$')
+    dimension: int | None = Field(None, ge=2, le=32768, strict=True)
+
+
+@router.post('/runtime/{kind}/profiles', status_code=201)
+def create_profile(kind: RetrievalKind, body: ProfilePayload, db: Session = Depends(get_db),
+                   scope=Depends(permission('models'))):
+    if (kind == 'embedding') != (body.dimension is not None):
+        raise BadRequestError('仅 Embedding 档案必须填写向量维度')
+    profiles.path_for(body.folder)
+    profiles.lock_binding(db, kind)
+    name = body.name.strip()
+    if any(p['name'].casefold() == name.casefold() for p in _runtime(db, kind)['profiles']):
+        raise ConflictError('此模型名称已存在')
+    item = RetrievalProfile(id=new_id('profile', 16), kind=kind, name=name,
+                            dimension=body.dimension, folder=body.folder)
+    db.add(item)
+    _log(db, scope, 'create', item.id, detail=dict(kind=kind, name=name, dimension=item.dimension))
+    db.commit()
+    return {'id': item.id}
+
+
+@router.delete('/runtime/{kind}/profiles/{ident}')
+def delete_profile(kind: RetrievalKind, ident: str, db: Session = Depends(get_db), scope=Depends(permission('models'))):
+    binding = profiles.lock_binding(db, kind)
+    if ident == 'default' or binding.profile == ident or db.scalar(select(IndexRun.id).filter_by(
+            status='running', profile=ident).limit(1).with_for_update()):
+        raise ConflictError('部署默认、使用中或正在重建的档案不能移除')
+    item = db.get(RetrievalProfile, ident, with_for_update=True)
+    if not item or item.kind != kind or item.id != ident:
+        raise NotFoundError('profile', ident)
+    db.delete(item)
+    _log(db, scope, 'delete', ident, detail=dict(kind=kind))
+    db.commit()
+    return {'deleted': ident}
+
+
+@router.post('/runtime/rerank/profiles/{ident}/activate')
+def activate_rerank(ident: str, db: Session = Depends(get_db), scope=Depends(permission('models'))):
+    candidate = profiles.active(db, 'rerank', ident)
+    enabled, batch_size = rerank_policy(db)
+    if not enabled:
+        raise ConflictError('请先启用重排')
+    db.commit()
+    try:
+        if not rerank.score_passages('请假', ['休假申请', '费用报销'], batch_size, candidate):
+            raise ValueError()
+    except Exception as exc:
+        raise ConflictError('候选重排模型未通过推理校验，未切换') from exc
+    binding = profiles.lock_binding(db, 'rerank')
+    profiles.active(db, 'rerank', ident, locked=binding)  # 推理期间可能已移除档案
+    _log(db, scope, 'activate', 'runtime:rerank', detail=dict(before=binding.profile, after=ident))
+    binding.profile, binding.revision = ident, binding.revision + 1
+    db.commit()
+    return {'profile': ident}

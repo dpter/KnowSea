@@ -32,6 +32,8 @@ from app.schemas.retrieval import (
     SearchResponse,
 )
 from app.services.access import published_document
+from app.services import profiles
+from app.services.model_tuning import rerank_policy
 from app.services.rerank import reciprocal_rank_fusion, rerank_docs, set_rerank_override
 
 logger = logging.getLogger("knowsea.retrieval")
@@ -234,7 +236,7 @@ class RetrievalService:
         request: SearchRequest,
         access: AccessScope | None = None,
     ) -> SearchResponse:
-        store = get_vector_store()
+        store = get_vector_store(profiles.active(db) if settings.vector_store == "milvus" else None)
         depth = (request.recall_depth
                  or max(request.top_k * settings.recall_depth_multiplier, request.top_k))
 
@@ -312,7 +314,9 @@ class RetrievalService:
             fused = reciprocal_rank_fusion(groups, k=settings.rrf_k)
             by_id = {c.chunk_id: c for c in candidates}
 
-            set_rerank_override(request.rerank_enabled)
+            enabled, batch_size = rerank_policy(db)
+            set_rerank_override(enabled and request.rerank_enabled is not False, batch_size,
+                                profiles.active(db, "rerank") if enabled else None)
             try:
                 reranked, rerank_applied = rerank_docs(request.query, fused)
             finally:

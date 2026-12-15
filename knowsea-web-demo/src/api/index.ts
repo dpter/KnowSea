@@ -2,7 +2,7 @@
 
 import { del, get, patch, post, postForm, put, request, requestResponse } from './client'
 import type {
-  BillingReport, Rate,
+  BillingReport, Rate, VectorInventory, IndexRun, RetrievalModelKind, RuntimeModel, InferenceResult,
   SessionSummary, FavoriteItem, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
   IngestJob, InstanceTestResult, KnowledgeBase, KnowledgeBaseInput, KnowledgeBaseListItem, ModelChange, ModelInstance, ModelProvider, ModelRoute,
@@ -57,6 +57,15 @@ export const documentApi = {
 }
 
 export const modelsApi = {
+  createProfile: (kind: RetrievalModelKind, body: {name: string; folder: string; dimension?: number}) =>
+    post<{id: string}>(`/models/runtime/${kind}/profiles`, body),
+  deleteProfile: (kind: RetrievalModelKind, id: string) => del(`/models/runtime/${kind}/profiles/${id}`),
+  activateRank: (id: string) => post(`/models/runtime/rerank/profiles/${id}/activate`, {}),
+  runtime: (kind: RetrievalModelKind) => get<RuntimeModel>(`/models/runtime/${kind}`),
+  tune: (kind: RetrievalModelKind, body: { batch_size: number; enabled: boolean }) =>
+    put<RuntimeModel>(`/models/runtime/${kind}`, body),
+  infer: (kind: RetrievalModelKind, body: { profile?: string; query: string; passages: string[] }) =>
+    post<InferenceResult>(`/models/runtime/${kind}/test`, body),
   providers: () => get<ModelProvider[]>('/models/providers'),
   createProvider: (body: Partial<ModelProvider> & { api_key?: string }) =>
     post<ModelProvider>('/models/providers', body),
@@ -191,4 +200,10 @@ export const connectorApi = {
 export const billingApi = {
   report: (days: number) => get<BillingReport>('/billing', { days }),
   rate: (body: Rate) => put('/billing/rate', body),
+}
+export const vectorApi = {
+  inventory: () => get<VectorInventory>('/vectors'),
+  runs: () => get<IndexRun[]>('/vectors/runs'),
+  rebuild: (body: { profile?: string; retry_of?: string }) => post<IndexRun>('/vectors/rebuild', body),
+  manage: (name: string, action: 'load' | 'release') => post(`/vectors/collections/${encodeURIComponent(name)}/${action}`, {}),
 }

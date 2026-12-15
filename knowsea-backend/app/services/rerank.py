@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from app.core.config import settings
+from app.services import profiles
 from app.core.logging_utils import safe_str
 
 logger = logging.getLogger("knowsea.rerank")
@@ -23,6 +24,14 @@ logger = logging.getLogger("knowsea.rerank")
 _reranker: Any = None
 _reranker_tried = False
 _reranker_lock = threading.Lock()
+
+
+def runtime_status() -> str:
+    if not settings.rerank_enabled:
+        return "disabled"
+    if not _reranker_tried:
+        return "unloaded"
+    return "loaded" if _reranker is not None else "unavailable"
 
 
 def get_reranker_model() -> Any | None:
@@ -41,7 +50,7 @@ def get_reranker_model() -> Any | None:
     return _reranker
 
 
-def _load_reranker() -> Any | None:
+def _load_reranker(local_path: str | None = None) -> Any | None:
     if not settings.rerank_enabled:
         logger.info("重排已通过 RERANK_ENABLED 关闭")
         return None
@@ -52,7 +61,7 @@ def _load_reranker() -> Any | None:
         logger.info("未安装 FlagEmbedding，Rerank 已跳过，保留原召回顺序")
         return None
 
-    model_name = settings.bge_reranker_large or "BAAI/bge-reranker-v2-m3"
+    model_name = local_path or settings.bge_reranker_large or "BAAI/bge-reranker-v2-m3"
     device = settings.bge_reranker_device or "cpu"
     try:
         reranker = FlagReranker(
@@ -129,10 +138,32 @@ def _clip(text: str) -> str:
 # 必须是 ContextVar 而非模块级变量：问答接口是同步 def，跑在 AnyIO 线程池里，
 # 用全局变量会让并发请求互相覆盖开关，A 请求关掉重排会导致 B 请求也不重排。
 _request_rerank_override: ContextVar[bool | None] = ContextVar("rerank_override", default=None)
+_request_batch: ContextVar[int | None] = ContextVar("rerank_batch", default=None)
 
 
-def set_rerank_override(value: bool | None) -> None:
+_request_profile = ContextVar("rerank_profile", default=None)
+
+
+def set_rerank_override(value: bool | None, batch_size: int | None = None, profile=None) -> None:
+    _request_profile.set(profile)
+    _request_batch.set(batch_size)
     _request_rerank_override.set(value)
+
+
+def score_passages(question: str, texts: list[str], batch_size: int, profile=None) -> list[float]:
+    """在线重排与诊断使用相同的截断、推理和完整性检查。"""
+    profile = profile or _request_profile.get()
+    model = profiles.load(profile) if profile and profile.folder else get_reranker_model()
+    if model is None:
+        return []
+    pairs = [[question, _clip(text.strip())] for text in texts]
+    scores = model.compute_score(pairs, batch_size=batch_size, max_length=512)
+    if isinstance(scores, float):
+        scores = [scores]
+    values = [float(score) for score in scores]
+    if len(values) != len(texts) or not all(math.isfinite(v) for v in values):
+        raise ValueError("重排返回了无效分数")
+    return values
 
 
 def rerank_docs(question: str, docs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
@@ -141,22 +172,14 @@ def rerank_docs(question: str, docs: list[dict[str, Any]]) -> tuple[list[dict[st
         return docs, False
     if _request_rerank_override.get() is False:
         return docs, False
-    model = get_reranker_model()
-    if model is None:
-        return docs, False
-
-    texts = [_clip((d.get("content") or d.get("text") or "").strip()) for d in docs]
-    pairs = [[question, text] for text in texts]
+    texts = [d.get("content") or d.get("text") or "" for d in docs]
     try:
-        scores = model.compute_score(pairs, batch_size=settings.rerank_batch_size, max_length=512)
-        if isinstance(scores, float):
-            scores = [scores]
+        scores = score_passages(question, texts, _request_batch.get() or settings.rerank_batch_size)
+        if not scores:
+            return docs, False
         scored = []
-        for doc, score in zip(docs, scores, strict=True):
+        for doc, value in zip(docs, scores, strict=True):
             item = dict(doc)
-            value = float(score)
-            if not math.isfinite(value):
-                raise ValueError("重排返回了无效分数")
             item["score"] = value
             item["rerank_score"] = value
             scored.append(item)

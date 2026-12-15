@@ -63,6 +63,14 @@ class SidecarEmbedding:
         return self._call(texts, "query")
 
 
+def runtime_status() -> str:
+    if not _model_tried:
+        return "unloaded"
+    if isinstance(_model, SidecarEmbedding):
+        return "sidecar"
+    return "loaded" if _model is not None else "unavailable"
+
+
 def get_bge_m3_ef() -> Any | None:
     """获取 BGE-M3 单例；不可用时返回 None。"""
     global _model, _model_tried
@@ -79,13 +87,13 @@ def get_bge_m3_ef() -> Any | None:
     return _model
 
 
-def _load_bge_m3() -> Any | None:
+def _load_bge_m3(local_path: str | None = None) -> Any | None:
     try:
         from pymilvus.model.hybrid import BGEM3EmbeddingFunction
     except ImportError:
         BGEM3EmbeddingFunction = None  # type: ignore[assignment]
 
-    model_name = settings.bge_m3_path or settings.bge_m3 or "BAAI/bge-m3"
+    model_name = local_path or settings.bge_m3_path or settings.bge_m3 or "BAAI/bge-m3"
 
     if BGEM3EmbeddingFunction is not None:
         device = settings.bge_device or "cpu"
@@ -113,6 +121,9 @@ def _load_bge_m3() -> Any | None:
                     logger.warning("BGE-M3 CPU 初始化也失败：%s", safe_str(cpu_exc))
             else:
                 logger.warning("BGE-M3 本地初始化失败：%s", safe_str(exc))
+
+    if local_path:
+        return None  # 指定档案绝不能回退到另一套权重
 
     # 本地 pymilvus.model 不可用 → 走 dataset_rag venv sidecar
     if settings.embedding_sidecar_python and settings.embedding_sidecar_root:
@@ -145,7 +156,9 @@ def _sparse_to_dicts(sparse: Any, count: int) -> list[dict[int, float]]:
 
 def _normalize_embeddings(embeddings: dict[str, Any], count: int) -> dict[str, Any] | None:
     sparse = embeddings.get("sparse")
-    if isinstance(sparse, list):
+    if sparse is None:
+        sparse_dicts = [{} for _ in range(count)]
+    elif isinstance(sparse, list):
         # sidecar 已经转成 {int: float} dict，JSON key 是字符串，这里转回 int
         sparse_dicts = [
             {int(k): float(v) for k, v in item.items()}

@@ -9,7 +9,7 @@ from app.integrations.vectorstores.milvus import MilvusVectorStore
 from app.integrations.vectorstores.qdrant import QdrantVectorStore
 
 
-def get_vector_store() -> VectorStore:
+def get_vector_store(profile=None) -> VectorStore:
     """按配置返回向量库实例。"""
     from app.core.config import settings
 
@@ -17,7 +17,7 @@ def get_vector_store() -> VectorStore:
         return MilvusVectorStore(
             host=settings.milvus_host,
             port=settings.milvus_port,
-            collection=settings.milvus_collection,
+            collection=profile.collection if profile else settings.milvus_collection, profile=profile,
         )
     if settings.vector_store == "qdrant":
         return QdrantVectorStore(

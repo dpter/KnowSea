@@ -16,21 +16,24 @@ from app.core.errors import ConflictError
 from app.db.models import Chunk, Document
 from app.integrations.vectorstores import get_vector_store
 from app.lm.embedding import generate_embeddings
+from app.services import profiles
 from app.services.chunk_quality import build_search_text, score_chunk
 
 logger = logging.getLogger("knowsea.chunk_edit")
 
 
-def _embed(chunk: Chunk) -> dict:
+def _embed(chunk: Chunk, profile) -> dict:
     """为单个切片生成与入库时同结构的向量记录；模型没有返回有效向量时抛 ValueError。"""
-    result = generate_embeddings([chunk.search_text or chunk.content])
+    result = profiles.docs(profile, [chunk.search_text or chunk.content], generate_embeddings)
     dense = result.get("dense") if result else None
-    if not dense or len(dense[0]) != settings.embedding_dim or not all(
+    if not dense or len(dense) != 1 or len(dense[0]) != profile.dimension or not all(
         math.isfinite(v) for v in dense[0]
     ) or not any(dense[0]):
         raise ValueError("向量模型没有返回有效向量")
     item: dict = {"chunk_id": chunk.id, "kb_id": chunk.kb_id, "dense_vector": dense[0]}
     sparse = (result.get("sparse") or []) if result else []
+    if settings.milvus_hybrid and (len(sparse) != 1 or not sparse[0] or not all(map(math.isfinite, sparse[0].values()))):
+        raise ValueError("混合检索需要有效的稀疏向量")
     if sparse:
         item["sparse_vector"] = sparse[0]
     return item
@@ -56,12 +59,16 @@ def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
     chunk.quality_score = score_chunk(body, chunk.section_path, chunk.retrieval_note)
     chunk.edited_by = operator or "anonymous"
     chunk.edited_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    profiles.note_write(db)
     chunk.vector_status = "pending"
     db.commit()
 
     if settings.vector_store == "milvus":
         try:
-            written = get_vector_store().upsert([_embed(chunk)])
+            profile = profiles.active(db)
+            db.commit()
+            written = get_vector_store(profile).upsert([_embed(chunk, profile)])
+            profiles.note_write(db, profile)
             if written != 1:
                 raise RuntimeError("向量库未确认写入")
         except Exception as exc:
@@ -70,7 +77,7 @@ def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
             chunk.vector_status = "failed"
             db.commit()
             return chunk
-        chunk.embedding_model = settings.bge_m3_path or settings.bge_m3
+        chunk.embedding_model = profile.name[:64]
     chunk.vector_status = "ready"
     db.commit()
     logger.info("切片 %s 已由 %s 修改并重新向量化", chunk.id, chunk.edited_by)

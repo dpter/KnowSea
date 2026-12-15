@@ -14,6 +14,7 @@ from app.db.models import ChatMessage, Chunk, Document, Feedback, KnowledgeBase
 from app.db.publication import published_chunk
 from app.services.billing import usage_query, totals
 from app.services.access import can
+from app.services.profiles import active
 
 router = APIRouter(prefix="/workbench", tags=["workbench"])
 
@@ -70,7 +71,7 @@ def overview(
         "daily_qa": daily_qa,
         "models": {
             "llm": settings.default_llm_model,
-            "embedding": settings.default_embedding_model,
-            "rerank": settings.default_rerank_model,
+            "embedding": active(db).name,
+            "rerank": active(db, "rerank").name,
         },
     }

@@ -249,8 +249,14 @@ test('菜单与默认入口区分问答、阅读、复核和系统管理；系�
   const reader = navigation(['ask', 'read'], ['ask', 'read'])
   assert.equal(reader.allowed('/scene/chat/library'), true)
   assert.equal(reader.allowed('/data/knowledge/list'), false)
+  for (const path of ['/model/models/embedding', '/model/models/rerank']) {
+    assert.equal(navigation(['models'], []).allowed(path), true)
+    assert.equal(reader.allowed(path), false)
+  }
   assert.equal(navigation(['billing'], []).allowed('/model/models/billing'), true)
   assert.equal(navigation(['models'], []).allowed('/model/models/billing'), false)
+  assert.equal(navigation(['vectors'], []).allowed('/model/models/vectorstore'), true)
+  assert.equal(navigation(['models'], []).allowed('/model/models/vectorstore'), false)
   const review = navigation(['review'], ['review'])
   assert.equal(review.landing(), '/evaluation/feedback/queue')
   assert.equal(review.allowed('/evaluation/center/sets'), false)
@@ -387,6 +393,24 @@ test('搜索只采用最后一次请求的结果，删除当前会话同步清�
   assert.equal(chat.sessions.value.length, 0)
 })
 
+test('重排使用已保存策略，按分数排序仍对应原候选', async t => {
+  const calls = []
+  const runtime = { kind: 'rerank', enabled: true, batch_size: 8, state: 'loaded' }
+  const page = setupPage(t, 'RetrievalModelPage', { modelsApi: {
+    runtime: async () => runtime,
+    tune: async (kind, data) => { calls.push({ kind, ...data }); return { ...runtime, ...data } },
+    infer: async (kind, data) => { calls.push({ kind, ...data }); return { ok: true, scores: [0.1, 0.9] } },
+  } }, { kind: 'rerank' })
+  await page.load()
+  page.batch.value = 12
+  await page.save()
+  assert.deepEqual(calls[0], { kind: 'rerank', batch_size: 12, enabled: true })
+  page.passages.value = ' 候选一\n\n候选二 '
+  await page.infer()
+  assert.deepEqual(calls[1].passages, ['候选一', '候选二'])
+  assert.equal(page.ranking.value[0].text, '候选二')
+})
+
 test('成本统计区分免费和未知，修改草稿不覆盖历史单价', async t => {
   const rates = [{ model: 'm', input_price: 0, output_price: 3 }]
   let saved
@@ -401,4 +425,35 @@ test('成本统计区分免费和未知，修改草稿不覆盖历史单价', as
   assert.equal(rates[0].output_price, 3)
   await page.save()
   assert.deepEqual(saved, { model: 'm', input_price: 0, output_price: 5 })
+})
+
+test('Embedding 候选测试不切换，确认切换走影子重建接口', async t => {
+  const runtime = { profile: 'default', profiles: [{ id: 'candidate', name: '候选', dimension: 2 }] }
+  const captured = []
+  const page = setupPage(t, 'RetrievalModelPage', { modelsApi: {
+    runtime: async () => runtime, infer: async (_, body) => { captured.push(body.profile); return {ok: true} },
+  }, vectorApi: { rebuild: async body => captured.push(body) } }, {kind: 'embedding'})
+  await page.load()
+  page.selected.value = 'candidate'
+  await page.infer()
+  assert.deepEqual(captured, ['candidate'])
+  await page.change()
+  assert.deepEqual(captured[1], {profile: 'candidate'})
+  assert.equal(page.model.value.profile, 'default')
+})
+
+test('向量库重试携带失败记录，轮询结束后刷新当前集合', async t => {
+  let previous, checked = 0, running = true
+  const page = setupPage(t, 'VectorPage', { vectorApi: {
+    rebuild: async body => { previous = body },
+    runs: async () => [{status: running ? 'running' : 'success'}],
+    inventory: async () => ({active: `v${++checked}`}),
+  } })
+  await page.rebuild('idx-old')
+  assert.deepEqual(previous, {retry_of: 'idx-old'})
+  await page.load(true)
+  assert.equal(checked, 1)
+  running = false
+  await page.load(true)
+  assert.equal(page.data.value.active, 'v2')
 })

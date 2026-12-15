@@ -65,10 +65,14 @@ def initialize_directory(db):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """建表、迁移账号范围，再启动任务恢复和后台工作线程。"""
+    from app.services.profiles import ensure_bindings
+
     init_db()
     with SessionLocal() as db:
         initialize_directory(db)
         seed_models(db)
+        ensure_bindings(db)
+        db.commit()
     # 补算历史切片质量分、恢复上次被中断的入库任务；任何失败都不影响启动
     from app.services.job_resume import recovery_loop, startup_maintenance
 
@@ -94,8 +98,15 @@ def _warmup_models() -> None:
         from app.lm.embedding import generate_embeddings
         from app.services.rerank import get_reranker_model
 
-        generate_embeddings(["预热"])
-        get_reranker_model()
+        from app.services import profiles
+        from app.db.base import SessionLocal
+        with SessionLocal() as db:
+            emb, rank = profiles.active(db), profiles.active(db, "rerank")
+        profiles.docs(emb, ["预热"], generate_embeddings)
+        if rank.folder:
+            profiles.load(rank)
+        else:
+            get_reranker_model()
         logger.info("模型预热完成")
     except Exception as exc:  # noqa: BLE001 - 预热失败不能拖垮启动
         logger.warning("模型预热失败：%s", exc)

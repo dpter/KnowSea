@@ -31,6 +31,8 @@ from app.integrations.vectorstores import get_vector_store
 from app.lm.embedding import generate_embeddings
 from app.services.chunk_quality import build_search_text, score_chunk
 from app.services.chunking import chunk_blocks
+from app.services import profiles
+from app.services.model_tuning import embedding_batch
 from app.services.tables import strip_image_refs
 
 
@@ -56,7 +58,8 @@ class ImportRun:
         if not self.revision:
             raise ValueError("入库任务尚未领取")
         self.started = started
-        self.store = get_vector_store()
+        self.profile = profiles.active(db) if settings.vector_store == "milvus" else None
+        self.store = get_vector_store(self.profile)
         self.vector_batches: list[list[dict]] = []
         self.attempted_ids: list[str] = []
         self.retired_ids: list[str] = []
@@ -248,20 +251,22 @@ class ImportRun:
         chunks = self.db.scalars(select(Chunk).where(
             Chunk.document_id == self.document.id, Chunk.ingest_revision == self.revision,
         ).order_by(Chunk.block_order)).all()
+        batch_size = embedding_batch(self.db)
         self.db.commit()  # 不在调用外部模型时持有读事务
         want_sparse = settings.milvus_hybrid
         sparse_count = 0
-        for start in range(0, len(chunks), 5):
-            batch = chunks[start:start + 5]
-            result = generate_embeddings([c.search_text or c.content for c in batch])
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start:start + batch_size]
+            result = profiles.docs(self.profile, [c.search_text or c.content for c in batch], generate_embeddings)
             dense = result.get("dense") if result else None
             if dense is None or len(dense) != len(batch) or any(
-                len(vector) != settings.embedding_dim or not all(math.isfinite(v) for v in vector)
+                len(vector) != self.profile.dimension or not all(math.isfinite(v) for v in vector)
                 or not any(vector) for vector in dense
             ):
                 raise WorkflowError("EMBEDDING_INCOMPLETE", "向量模型没有返回完整的有效向量")
             sparse = (result.get("sparse") or []) if result else []
-            if want_sparse and len(sparse) != len(batch):
+            if want_sparse and (len(sparse) != len(batch) or any(
+                    not row or not all(map(math.isfinite, row.values())) for row in sparse)):
                 # 稀疏向量缺失时不能静默降级：混合检索依赖它，否则精确术语召不回来
                 raise WorkflowError("EMBEDDING_INCOMPLETE", "向量模型没有返回完整的稀疏向量")
             items = []
@@ -274,7 +279,7 @@ class ImportRun:
                 items.append(item)
             self.vector_batches.append(items)
         self.log(
-            f"向量化完成：{len(chunks)} 个切片，向量维度 {settings.embedding_dim}"
+            f"向量化完成：{len(chunks)} 个切片，向量维度 {self.profile.dimension}"
             + (f"，稀疏向量 {sparse_count} 条" if want_sparse else "，未启用稀疏向量")
         )
         return {}
@@ -308,12 +313,13 @@ class ImportRun:
                       Chunk.ingest_revision == self.document.active_revision)
         old_ids = list(self.db.scalars(select(Chunk.id).where(*old_filter)))
         uses_milvus = settings.vector_store == "milvus"
+        profiles.note_write(self.db, self.profile)
         updated = self.db.execute(update(Chunk).where(Chunk.document_id == self.document.id,
             Chunk.ingest_revision == self.revision).values(
             vector_status="ready",
             # Milvus uses chunk_id as its explicit primary key (auto_id=False).
             vector_id=Chunk.id if uses_milvus else None,
-            embedding_model=(settings.bge_m3_path or settings.bge_m3) if uses_milvus else None,
+            embedding_model=self.profile.name[:64] if uses_milvus else None,
         ))
         if updated.rowcount != state["chunk_count"]:
             raise WorkflowError("PUBLISH_INCOMPLETE", "待发布切片数量与预期不符")

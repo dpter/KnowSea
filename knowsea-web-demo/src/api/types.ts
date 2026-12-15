@@ -533,6 +533,31 @@ export interface UploadCapabilities {
   max_files: number
 }
 
+export type RetrievalModelKind = 'embedding' | 'rerank'
+export interface RuntimeModel {
+  profile: string
+  profiles: { id: string; name: string; dimension: number | null }[]
+  kind: RetrievalModelKind
+  model: string
+  device: string
+  state: 'unloaded' | 'loaded' | 'unavailable' | 'disabled' | 'sidecar' | 'configured'
+  enabled: boolean
+  batch_size: number
+  dimension: number | null
+  vector_store: string
+  hybrid: boolean
+  updated_by: string | null
+  updated_at: string | null
+}
+export interface InferenceResult {
+  ok: boolean
+  message: string
+  latency_ms: number
+  dimension?: number
+  sparse_terms?: number
+  scores?: number[]
+}
+
 export interface Usage {
   calls: number
   tokens: number
@@ -548,4 +573,28 @@ export interface BillingReport {
   departments: (Usage & { name: string })[]
   rates: Rate[]
   options: string[]
+}
+export interface IndexRun {
+  id: string
+  profile: string
+  collection: string
+  status: string
+  total: number
+  written: number
+  message: string | null
+  created_at: string
+  updated_at: string
+}
+export interface VectorInventory {
+  backend: string
+  model: string
+  profile: string
+  dimension: number
+  active: string
+  connected: boolean | null
+  hybrid: boolean
+  collections: Array<{
+    name: string; state: string; count: number | null; dimension: number | null; sparse?: boolean; building: boolean
+    indexes: { name: string; field: string; type: string; metric: string; state: string; indexed: number; pending: number }[]
+  }>
 }

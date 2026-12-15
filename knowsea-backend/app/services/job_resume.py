@@ -72,7 +72,9 @@ def _run_queue(pending: list[tuple[str, str, list[str]]]) -> None:
         try:
             if staged:
                 try:
-                    get_vector_store().delete_chunks(staged)
+                    from app.services.profiles import active
+                    with SessionLocal() as db:
+                        get_vector_store(active(db)).delete_chunks(staged)
                 except Exception:
                     # 残留向量对应的切片已删除，检索时会被业务库过滤掉
                     logger.warning("中断任务的残留向量清理失败：job=%s", job_id, exc_info=True)
@@ -91,7 +93,9 @@ def startup_maintenance() -> dict[str, int]:
         with SessionLocal() as db:
             summary["rescored"] = backfill_quality_scores(db)
             from app.services.connectors import close_stale_runs
+            from app.services.vector_admin import expire
 
+            expire(db)
             summary["stale_syncs"] = close_stale_runs(db)
             if settings.resume_jobs_on_startup:
                 pending = collect_resumable_jobs(db)
@@ -110,10 +114,12 @@ def startup_maintenance() -> dict[str, int]:
 def recovery_loop(stop: threading.Event) -> None:
     """进程重启时租约可能尚未过期，不能只在启动时检查一次。"""
     from app.services.connectors import close_stale_runs
+    from app.services.vector_admin import expire
 
     while not stop.wait(30):
         try:
             with SessionLocal() as db:
+                expire(db)
                 close_stale_runs(db)
                 pending = collect_resumable_jobs(db) if settings.resume_jobs_on_startup else []
             _run_queue(pending)

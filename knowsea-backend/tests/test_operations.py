@@ -21,9 +21,10 @@ from app.db.models import (ChatMessage, ChatSession, Chunk, Connector, Document,
                            ModelChangeLog, ResourceGrant, SyncRun, TaskAuthority, User)
 from app.main import app
 from app.schemas.retrieval import SearchRequest
-from app.services import billing, connectors
-from app.db.models import Membership, DirectoryNode
+from app.services import billing, connectors, profiles, vector_admin
+from app.db.models import IndexRun, Membership, DirectoryNode
 from app.services.access import bootstrap, resolve
+from app.services.model_tuning import embedding_batch
 from app.services.retrieval import retriever
 
 
@@ -42,6 +43,8 @@ class OperationsTests(TestCase):
                         ResourceGrant(id='grant', principal='user:u', kb_id='k', tier='manage')])
         with self.sessions() as db:
             bootstrap(db)
+            from app.services.profiles import ensure_bindings
+            ensure_bindings(db)
             db.commit()
             self.scope = resolve(db, db.get(User, 'u'))
 
@@ -50,11 +53,46 @@ class OperationsTests(TestCase):
                 yield db
 
         self.enterContext(patch.dict(app.dependency_overrides, {current_scope: lambda: self.scope, get_db: database}))
-        self.enterContext(patch.multiple(settings, milvus_metric_type='COSINE', auth_enabled=True, vector_store='keyword', rerank_enabled=True,
+        self.enterContext(patch.multiple(settings, retrieval_models_root='', milvus_metric_type='COSINE', auth_enabled=True, vector_store='keyword', rerank_enabled=True,
                                          connector_allowed_roots=str(self.root), embedding_dim=2, milvus_hybrid=True))
         self.enterContext(patch.object(connectors, 'SessionLocal', self.sessions))
         self.client = TestClient(app, base_url='http://testserver/api/v1/')
         self.addCleanup(self.client.close)
+
+    def test_inference_validation_and_batch_persistence(self):
+        url = 'models/runtime/embedding'
+        self.assertEqual(self.client.put(url, json={'batch_size': 33}).status_code, 400)
+        self.assertEqual(self.client.put(url, json={'batch_size': 3}).json()['batch_size'], 3)
+        with self.sessions() as db:
+            self.assertEqual(embedding_batch(db), 3)
+        with patch('app.lm.embedding.generate_query_embedding') as generate:
+            for vector, ok in [([0.1], False), ([0.0, 0.0], False), ([0.3, 0.7], True)]:
+                generate.return_value = dict(dense=vector, sparse={1: 0.2})
+                result = self.client.post(url + '/test', json={'query': '不记录测试文本'}).json()
+                self.assertEqual(result['ok'], ok)
+        with self.sessions() as db:
+            self.assertNotIn('不记录测试文本', str(db.scalars(select(ModelChangeLog.detail)).all()))
+
+    def test_reranking_uses_saved_policy_in_live_search_and_diagnostics(self):
+        url = 'models/runtime/rerank'
+        with self.sessions.begin() as db:
+            db.add(Document(id='d', kb_id='k', title='制度', status='ready'))
+            db.add(Chunk(id='c', document_id='d', kb_id='k', content='申请年假', search_text='申请年假'))
+        request = SearchRequest(query='申请年假', rerank_enabled=True)
+        with patch('app.services.rerank.get_reranker_model') as load:
+            self.client.put(url, json={'enabled': False, 'batch_size': 7}).raise_for_status()
+            with self.sessions() as db:
+                self.assertFalse(retriever.search(db, request).rerank_applied)
+            load.assert_not_called()
+            self.client.put(url, json={'enabled': True, 'batch_size': 7}).raise_for_status()
+            load.return_value.compute_score.return_value = [0.9]
+            with self.sessions() as db:
+                self.assertTrue(retriever.search(db, request).rerank_applied)
+            self.assertEqual(load.return_value.compute_score.call_args.kwargs['batch_size'], 7)
+            payload = {'query': '休假', 'passages': ['休假', '差旅']}
+            self.assertFalse(self.client.post(url + '/test', json=payload).json()['ok'])
+            load.return_value.compute_score.return_value = [0.8, 0.1]
+            self.assertEqual(self.client.post(url + '/test', json=payload).json()['scores'], [0.8, 0.1])
 
     def test_cost_snapshots_rates_dept_and_unknowns(self):
         def price(i, o):
@@ -92,6 +130,147 @@ class OperationsTests(TestCase):
         self.assertEqual(data['trend'][0]['cost'], 0.00105)
         self.assertIsNone(billing.parse_usage(dict(total_tokens=15, prompt_tokens=1, completion_tokens=9))[1])
         self.assertEqual(self.client.put('billing/rate', json=dict(model='bad', input_price=-1, output_price=0)).status_code, 422)
+
+    def add_profile(self, kind):
+        settings.retrieval_models_root = str(self.root)
+        folder = self.root / 'weights'
+        folder.mkdir(exist_ok=True)
+        (folder / 'config.json').write_text('{}')
+        body = dict(name='候选', folder='weights', dimension=2 if kind == 'embedding' else None)
+        url = 'models/runtime/' + kind + '/profiles'
+        self.assertEqual(self.client.post(url, json={**body, 'folder': '../outside'}).status_code, 422)
+        response = self.client.post(url, json=body)
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()['id']
+
+    def test_rerank_activate_checks_and_actual_binding(self):
+        ident = self.add_profile('rerank')
+        url = 'models/runtime/rerank'
+        endpoint = url + '/profiles/' + ident
+        with patch.object(profiles, 'load') as load:
+            load.return_value.compute_score.return_value = [float('nan'), 0.3]
+            self.assertEqual(self.client.post(endpoint + '/activate').status_code, 409)
+            self.assertEqual(self.client.get(url).json()['profile'], 'default')
+            load.return_value.compute_score.return_value = [0.9, 0.2]
+            self.client.post(endpoint + '/activate').raise_for_status()
+            self.assertEqual(self.client.get(url).json()['profile'], ident)
+            result = self.client.post(url + '/test', json=dict(query='问', passages=['a', 'b'])).json()
+            self.assertTrue(result['ok'])
+            self.assertEqual(load.call_args.args[0].id, ident)
+            self.assertEqual(self.client.delete(endpoint).status_code, 409)
+            self.assertNotIn(str(self.root), self.client.get(url).text)
+
+    def shadow(self):
+        settings.vector_store = 'milvus'
+        ident = self.add_profile('embedding')
+        with self.sessions.begin() as db:
+            db.add_all([Document(id='d', kb_id='k', title='线上', status='ready'),
+                        Document(id='i', kb_id='k', title='回滚', status='inactive'),
+                        Chunk(id='c', document_id='d', kb_id='k', content='内部'),
+                        Chunk(id='old', document_id='i', kb_id='k', content='旧'),
+                        Chunk(id='stage', document_id='d', kb_id='k', content='新', ingest_revision='stage')])
+        self.enterContext(patch.object(vector_admin, 'launch', side_effect=vector_admin.execute))
+        load = self.enterContext(patch.object(profiles, 'load')).return_value
+        load.encode_queries.return_value = dict(dense=[[1, 0]], sparse=[{1: 1}])
+        load.encode_documents.return_value = dict(dense=[[1, 0], [0, 1]], sparse=[{1: 1}, {2: 1}])
+        store = self.enterContext(patch.object(vector_admin, 'get_vector_store')).return_value
+        store.upsert.return_value = 2
+        client = store._connect.return_value
+        client.has_collection.return_value = False
+        client.query.return_value = [{'count(*)': 2}]
+        client.search.return_value = [[{'id': 'c'}]]
+        client.describe_collection.return_value = {'fields': [dict(name='dense_vector', params={'dim': 2}),
+                                                              dict(name='sparse_vector')]}
+        client.get_collection_stats.return_value = {'row_count': 2}
+        client.get_load_state.return_value = dict(state='Loaded')
+        client.list_indexes.return_value = ['dense_vector', 'sparse_vector']
+        client.describe_index.side_effect = lambda index_name, **kw: dict(field_name=index_name, state='Finished',
+                    metric_type='IP' if index_name == 'sparse_vector' else 'COSINE', pending_index_rows=0)
+        return ident, load, store
+
+    def test_shadow_switch_includes_recoverable_versions_and_protects_active(self):
+        ident, _, store = self.shadow()
+        self.client.post('vectors/rebuild', json={'profile': ident}).raise_for_status()
+        run = self.client.get('vectors/runs').json()[0]
+        self.assertEqual(run['status'], 'success', run)
+        self.assertEqual({row['chunk_id'] for row in store.upsert.call_args.args[0]}, {'c', 'old'})
+        with self.sessions() as db:
+            self.assertEqual(profiles.active(db).collection, run['collection'])
+            self.assertEqual(profiles.active(db).id, ident)
+        self.assertEqual(self.client.post('vectors/collections/' + run['collection'] + '/release').status_code, 409)
+        self.assertEqual(self.client.post('vectors/collections/foreign/load').status_code, 404)
+        self.assertEqual(self.client.get('models/runtime/embedding').json()['profile'], ident)
+        self.assertEqual(self.client.get('workbench/overview').json()['models']['embedding'], '候选')
+        self.assertEqual(self.client.delete('models/runtime/embedding/profiles/' + ident).status_code, 409)
+
+    def test_shadow_failures_never_publish(self):
+        ident, model, store = self.shadow()
+        def build():
+            response = self.client.post('vectors/rebuild', json={'profile': ident})
+            self.assertEqual(response.status_code, 202, response.text)
+            with self.sessions() as db:
+                self.assertEqual(profiles.active(db).id, 'default')
+                self.assertEqual(db.get(IndexRun, response.json()['id']).status, 'failed')
+        model.encode_queries.return_value['dense'] = [[1]]
+        build()
+        store.upsert.assert_not_called()
+        model.encode_queries.return_value['dense'] = [[1, 0]]
+        store.upsert.return_value = 1
+        build()
+        store.upsert.return_value = 2
+        store._connect.return_value.query.return_value = [{'count(*)': 1}]
+        build()
+        store._connect.return_value.query.return_value = [{'count(*)': 2}]
+        def concurrent(*args):
+            with self.sessions.begin() as db:
+                profiles.note_write(db)
+            return 2
+        store.upsert.side_effect = concurrent
+        build()
+        def revoke(*args):
+            with self.sessions.begin() as db:
+                db.get(User, 'u').is_active = False
+            return 2
+        store.upsert.side_effect = revoke
+        build()
+        store._connect.return_value.drop_collection.assert_not_called()
+
+    def test_shadow_expired_lease_and_duplicate(self):
+        settings.vector_store = 'milvus'
+        with patch.object(vector_admin, 'launch'):
+            run = self.client.post('vectors/rebuild', json={}).json()
+            self.assertEqual(self.client.post('vectors/rebuild', json={}).status_code, 409)
+            with self.sessions.begin() as db:
+                db.get(IndexRun, run['id']).lease_expires_at = now() - timedelta(seconds=10)
+            self.assertEqual(self.client.get('vectors/runs').json()[0]['status'], 'failed')
+            self.assertEqual(self.client.post('vectors/rebuild', json=dict(retry_of=run['id'])).status_code, 202)
+
+    def test_global_permissions_and_model_switch_are_independent(self):
+        self.assertIsNone(self.client.get('vectors').json()['connected'])
+        self.assertEqual(self.client.post('vectors/rebuild', json={}).status_code, 409)
+        self.scope = AccessScope(user_id='r', kb_ids=[], extra={'permissions': ['models'], 'tiers': {}})
+        for url in ['vectors', 'vectors/runs', 'billing']:
+            self.assertEqual(self.client.get(url).status_code, 403)
+        settings.vector_store = 'milvus'
+        self.scope.extra['permissions'] = ['vectors']
+        self.assertEqual(self.client.post('vectors/rebuild', json={'profile': 'other'}).status_code, 403)
+
+    def test_milvus_inventory_is_scoped_and_failure_is_explicit(self):
+        settings.vector_store = 'milvus'
+        with patch('app.api.vectors.get_vector_store') as store:
+            client = store.return_value._connect.return_value
+            client.list_collections.return_value = ['someone_else', settings.milvus_collection]
+            client.get_collection_stats.return_value = {'row_count': '42'}
+            client.describe_collection.return_value = {'fields': [dict(name='dense_vector', params={'dim': '2'})]}
+            client.get_load_state.return_value = {'state': 'Loaded'}
+            response = self.client.get('vectors')
+            self.assertNotIn('someone_else', response.text)
+            row = response.json()['collections'][0]
+            self.assertEqual((row['count'], row['dimension']), (42, 2))
+            client.list_collections.side_effect = RuntimeError('internal location')
+            response = self.client.get('vectors')
+            self.assertIs(response.json()['connected'], False)
+            self.assertNotIn('internal location', response.text)
 
     def test_cost_trend_utc8_midnight_and_missing_days(self):
         with self.sessions.begin() as db:

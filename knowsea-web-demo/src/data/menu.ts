@@ -78,9 +78,9 @@ export const menuGroups: MenuGroup[] = [
     children: [
       { id: 'models', title: '模型管理', icon: 'Cpu', pages: [
         { id: 'llm', title: '大模型接入', icon: 'Cpu', view: 'modelLlm' },
-        { id: 'embedding', title: 'Embedding', icon: 'Aim' },
-        { id: 'rerank', title: '重排模型', icon: 'Sort' },
-        { id: 'vectorstore', title: '向量库配置', icon: 'Server' },
+        { id: 'embedding', title: 'Embedding', icon: 'Aim', view: 'embedding' },
+        { id: 'rerank', title: '重排模型', icon: 'Sort', view: 'rerank' },
+        { id: 'vectorstore', title: '向量库管理', icon: 'Coin', view: 'vectors' },
         { id: 'billing', title: '成本统计', icon: 'DataLine', view: 'billing' },
       ] },
       { id: 'guard', title: '安全护栏', icon: 'Lock', pages: [

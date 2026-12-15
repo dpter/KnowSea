@@ -151,6 +151,7 @@ class Settings(BaseSettings):
     chunks_collection: str = "kb_chunks"
     entity_name_collection: str = "kb_graph_entity_names"
     item_name_collection: str = "kb_item_names"
+    retrieval_models_root: str = ""
     embedding_dim: int = 1024
     milvus_metric_type: str = "COSINE"
     milvus_min_cosine_score: float = 0.75

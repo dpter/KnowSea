@@ -524,6 +524,8 @@ def _transition(db, scope, doc, status):
         raise BadRequestError("无效的文档状态")
     head = upload_head(db, doc)
     versions = _locked_versions(db, doc)
+    from app.services.profiles import note_write
+    note_write(db)
     if status == "deleted":
         doc.managed_hash = None
         return

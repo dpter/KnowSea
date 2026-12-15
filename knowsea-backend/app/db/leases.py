@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.models import IngestJob, SyncRun
+from app.db.models import IndexRun, IngestJob, SyncRun
 
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 120
@@ -25,7 +25,7 @@ def deadline() -> datetime:
     return now() + timedelta(seconds=LEASE_SECONDS)
 
 
-def renew(db: Session, model: type[IngestJob] | type[SyncRun], ident: str, execution_id: str) -> None:
+def renew(db: Session, model: type[IngestJob] | type[SyncRun] | type[IndexRun], ident: str, execution_id: str) -> None:
     with db.no_autoflush:
         changed = db.execute(update(model).where(
             model.id == ident, model.status == 'running', model.execution_id == execution_id,
@@ -36,7 +36,7 @@ def renew(db: Session, model: type[IngestJob] | type[SyncRun], ident: str, execu
 
 
 @contextmanager
-def heartbeat(sessions: sessionmaker, model: type[IngestJob] | type[SyncRun], ident: str, execution_id: str):
+def heartbeat(sessions: sessionmaker, model: type[IngestJob] | type[SyncRun] | type[IndexRun], ident: str, execution_id: str):
     """外部服务可能比租期慢；绝不跨线程共享工作会话。"""
     stop = threading.Event()
 
