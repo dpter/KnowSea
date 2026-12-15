@@ -42,9 +42,11 @@ export const documentApi = {
   getJob: (jobId: string) => get<IngestJob>(`/jobs/${jobId}`),
   recentUploads: (params?: { kb_id?: string; limit?: number }) =>
     get<RecentUpload[]>('/documents/recent', params),
-  chunks: (params?: { keyword?: string; kb_id?: string; document_id?: string; vector_status?: string; page?: number; size?: number }) =>
+  chunks: (params?: { keyword?: string; kb_id?: string; document_id?: string; issue?: string; vector_status?: string; page?: number; size?: number }) =>
     get<Page<ChunkItem>>('/documents/chunks', params),
-  chunkStats: () => get<ChunkStats>('/documents/chunks/stats'),
+  chunkStats: (params?: { keyword?: string; kb_id?: string; document_id?: string; governance?: string }) =>
+    get<ChunkStats>('/documents/chunks/stats', params),
+  retryVector: (id: string) => post<ChunkItem>(`/documents/chunks/${id}/retry-vector`, {}),
   updateChunk: (id: string, data: { content: string }) =>
     patch<ChunkItem>(`/documents/chunks/${id}`, data),
   jobs: (params?: { status?: string; source_type?: string; kb_id?: string; keyword?: string; page?: number; size?: number }) =>

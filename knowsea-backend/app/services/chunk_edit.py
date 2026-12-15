@@ -9,6 +9,7 @@ import logging
 import math
 from datetime import datetime, timezone
 
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -17,6 +18,7 @@ from app.db.models import Chunk, Document
 from app.integrations.vectorstores import get_vector_store
 from app.lm.embedding import generate_embeddings
 from app.services import profiles
+from app.services.access import published_document
 from app.services.chunk_quality import build_search_text, score_chunk
 
 logger = logging.getLogger("knowsea.chunk_edit")
@@ -44,13 +46,11 @@ def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
     """修改正文并重新向量化。
 
     返回的切片 vector_status 为 failed 时表示正文已保存、但向量没有更新成功，
-    此时该切片不参与检索，需要重新保存一次。
+    此时该切片不参与检索，可从质量校验重试。
     """
     if document.active_job_id:
         raise ConflictError("文档正在重新处理，处理完成后才能编辑切片", code="DOCUMENT_JOB_ACTIVE")
-    if chunk.vector_status != "ready" or (
-        document.active_revision and chunk.ingest_revision != document.active_revision
-    ):
+    if chunk.vector_status != "ready" or chunk.ingest_revision != document.active_revision:
         raise ConflictError("只有已发布的切片才能编辑", code="CHUNK_NOT_PUBLISHED")
 
     body = content.strip()
@@ -63,6 +63,30 @@ def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
     chunk.vector_status = "pending"
     db.commit()
 
+    return _sync_vector(db, chunk)
+
+
+def retry_vector(db: Session, chunk: Chunk) -> Chunk:
+    if settings.vector_store != "milvus":
+        raise ConflictError("当前未启用 Milvus，无法重试向量写入")
+    # 条件更新避免两个操作员同时重试；不重写正文、编辑人和质量分。
+    active = select(Document.id).where(
+        Document.id == Chunk.document_id, Document.kb_id == Chunk.kb_id,
+        Document.active_job_id.is_(None), published_document(),
+        Document.active_revision.is_not_distinct_from(Chunk.ingest_revision),
+    ).correlate(Chunk).exists()
+    result = db.execute(update(Chunk).where(
+        Chunk.id == chunk.id, Chunk.vector_status == "failed", active,
+    ).values(vector_status="pending").execution_options(synchronize_session=False))
+    if result.rowcount != 1:
+        raise ConflictError("仅可重试当前版本中向量失败且文档未在处理的切片")
+    profiles.note_write(db)
+    db.refresh(chunk)
+    db.commit()
+    return _sync_vector(db, chunk)
+
+
+def _sync_vector(db: Session, chunk: Chunk) -> Chunk:
     if settings.vector_store == "milvus":
         try:
             profile = profiles.active(db)
@@ -80,5 +104,5 @@ def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
         chunk.embedding_model = profile.name[:64]
     chunk.vector_status = "ready"
     db.commit()
-    logger.info("切片 %s 已由 %s 修改并重新向量化", chunk.id, chunk.edited_by)
+    logger.info("切片 %s 向量已同步，正文编辑人：%s", chunk.id, chunk.edited_by)
     return chunk

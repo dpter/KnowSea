@@ -59,6 +59,57 @@ class OperationsTests(TestCase):
         self.client = TestClient(app, base_url='http://testserver/api/v1/')
         self.addCleanup(self.client.close)
 
+    def seed_chunks(self):
+        with self.sessions.begin() as db:
+            for name, kb, level in [('doc', 'k', '内部'), ('hidden', 'k', '机密'), ('other', 'other', '内部'),
+                                    ('expired', 'k', '内部'), ('blocked', 'k', '内部')]:
+                db.add(Document(id=name, title=name, kb_id=kb, security_level=level, active_revision='live',
+                                status='ready', valid_to='2010-01-01' if name == 'expired' else None))
+                db.add(Chunk(id=name, kb_id=kb, document_id=name, content='申请年假', quality_score=0.25,
+                             ingest_revision='live'))
+            for name, rev, status, score in [('old', 'old', 'ready', 0.2), ('high', 'live', 'ready', 0.5),
+                                              ('low', 'live', 'ready', 0.49), ('failed', 'live', 'failed', 0.4),
+                                              ('staged', 'next', 'failed', 0.4)]:
+                db.add(Chunk(id=name, kb_id='k', document_id='doc', content='申请年假', quality_score=score,
+                             vector_status=status, ingest_revision=rev, edited_by='original', hit_count=1))
+        self.scope.extra['blocked'].add('blocked')
+
+    def test_quality_scopes_aggregates_and_pages_match(self):
+        self.seed_chunks()
+        url = 'documents/chunks'
+        stats = self.client.get(url + '/stats?governance=true').json()
+        self.assertEqual((stats['total'], stats['low_quality'], stats['never_hit'], stats['failed']), (4, 2, 1, 1))
+        first = self.client.get(url + '?issue=low_quality&size=1').json()
+        self.assertEqual((first['total'], len(first['items'])), (2, 1))
+        self.assertEqual(self.client.get(url + '?issue=never_hit').json()['items'][0]['id'], 'doc')
+        self.assertEqual(self.client.get(url + '?issue=all&kb_id=other').json()['total'], 0)
+        self.assertEqual(self.client.get(url + '/stats?governance=true&keyword=不存在').json()['total'], 0)
+        self.assertEqual(self.client.get(url + '?issue=invalid').status_code, 422)
+        self.scope.extra['tiers']['k'] = 2
+        self.assertEqual(self.client.get(url + '?issue=all').json()['total'], 0)
+        self.assertEqual(self.client.post(url + '/failed/retry-vector').status_code, 404)
+
+    def test_retry_only_current_failed_chunk_without_overwriting_edits(self):
+        self.seed_chunks()
+        def retry(ident):
+            return self.client.post(f'documents/chunks/{ident}/retry-vector')
+        self.assertEqual(retry('staged').status_code, 404)
+        self.assertEqual(retry('failed').status_code, 409)  # 关键词模式不能伪造向量成功
+        with patch.object(settings, 'vector_store', 'milvus'), patch('app.services.chunk_edit.generate_embeddings') as embed, \
+                patch('app.services.chunk_edit.get_vector_store') as store:
+            self.assertEqual(retry('high').status_code, 409)
+            embed.return_value = {'dense': [[0.3, 0.4]], 'sparse': [{}]}
+            self.assertEqual(retry('failed').json()['vector_status'], 'failed')
+            store.return_value.upsert.assert_not_called()
+            embed.return_value = {'dense': [[0.3, 0.4]], 'sparse': [{2: 0.5}]}
+            store.return_value.upsert.return_value = 0
+            self.assertEqual(retry('failed').json()['vector_status'], 'failed')
+            store.return_value.upsert.return_value = 1
+            result = retry('failed').json()
+            self.assertEqual((result['vector_status'], result['edited_by']), ('ready', 'original'))
+            self.assertEqual(retry('failed').status_code, 409)
+            self.assertEqual(store.return_value.upsert.call_count, 2)
+
     def test_inference_validation_and_batch_persistence(self):
         url = 'models/runtime/embedding'
         self.assertEqual(self.client.put(url, json={'batch_size': 33}).status_code, 400)

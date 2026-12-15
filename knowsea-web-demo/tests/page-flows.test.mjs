@@ -249,6 +249,8 @@ test('菜单与默认入口区分问答、阅读、复核和系统管理；系�
   const reader = navigation(['ask', 'read'], ['ask', 'read'])
   assert.equal(reader.allowed('/scene/chat/library'), true)
   assert.equal(reader.allowed('/data/knowledge/list'), false)
+  assert.equal(reader.allowed('/data/jobs/quality'), false)
+  assert.equal(navigation(['read'], ['chunk']).allowed('/data/jobs/quality'), true)
   for (const path of ['/model/models/embedding', '/model/models/rerank']) {
     assert.equal(navigation(['models'], []).allowed(path), true)
     assert.equal(reader.allowed(path), false)
@@ -391,6 +393,26 @@ test('搜索只采用最后一次请求的结果，删除当前会话同步清�
   assert.equal(chat.currentSessionId.value, '')
   assert.equal(chat.messages.value.length, 0)
   assert.equal(chat.sessions.value.length, 0)
+})
+
+test('质量校验按库、关键词与问题类型筛选，重试后刷新统计', async t => {
+  const rows = [], stats = [], retries = []
+  const page = setupPage(t, 'ChunkManagePage', { documentApi: {
+    chunks: async p => { rows.push(p); return { items: [{ id: 'c' }], total: 42 } },
+    chunkStats: async p => { stats.push(p); return { failed: 42 } },
+    retryVector: async id => { retries.push(id); return { vector_status: 'ready' } },
+  } }, { governance: true })
+  Object.assign(page.filters, { keyword: '  申请  ', kb_id: 'k' })
+  page.issue.value = 'failed'
+  await page.load()
+  assert.equal(rows[0].issue, 'failed')
+  assert.equal(stats[0].governance, 'true')
+  assert.equal(stats[0].keyword, '申请')
+  assert.equal(stats[0].kb_id, 'k')
+  assert.equal(page.total.value, 42)
+  await page.retry(page.rows.value[0])
+  assert.deepEqual(retries, ['c'])
+  assert.equal(stats.length, 2)
 })
 
 test('重排使用已保存策略，按分数排序仍对应原候选', async t => {

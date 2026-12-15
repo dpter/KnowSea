@@ -15,6 +15,7 @@ const viewComponents: Record<string, () => Promise<any>> = {
   upload: () => import('@/views/UploadPage.vue'),
   retrieval: () => import('@/views/RetrievalConfigPage.vue'),
   modelLlm: () => import('@/views/ModelManagePage.vue'),
+  quality: () => import('@/views/ChunkManagePage.vue'),
   embedding: () => import('@/views/RetrievalModelPage.vue'),
   rerank: () => import('@/views/RetrievalModelPage.vue'),
   billing: () => import('@/views/BillingPage.vue'),
@@ -37,6 +38,7 @@ const viewComponents: Record<string, () => Promise<any>> = {
 
 /** 同一个页面组件按菜单项传不同的模式参数 */
 const viewProps: Record<string, Record<string, unknown>> = {
+  quality: { governance: true },
   embedding: { kind: 'embedding' }, rerank: { kind: 'rerank' },
   evalSets: { mode: 'sets' }, evalRetrieval: { mode: 'retrieval' },
   evalGeneration: { mode: 'generation' }, evalReports: { mode: 'reports' },

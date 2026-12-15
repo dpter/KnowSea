@@ -6,7 +6,7 @@
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import PurePosixPath
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import (
     APIRouter,
@@ -80,7 +80,7 @@ from app.services.access import (
     require,
     visibility_labels,
 )
-from app.services.chunk_edit import update_chunk
+from app.services.chunk_edit import retry_vector, update_chunk
 from app.services.ingest import enqueue, process_document
 
 kb_router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -767,11 +767,37 @@ def retry_job(
 
 # ---------- 全局切片管理 ----------
 
+QualityIssue = Literal["all", "low_quality", "never_hit", "failed", "pending"]
+_READY = Chunk.vector_status == "ready"
+_ISSUES = {
+    "low_quality": and_(_READY, Chunk.quality_score > 0, Chunk.quality_score < 0.5),
+    "never_hit": and_(_READY, func.coalesce(Chunk.hit_count, 0) == 0),
+    "failed": Chunk.vector_status == "failed",
+    "pending": Chunk.vector_status == "pending",
+}
+
+
+def _chunk_query(stmt, scope, keyword, kb_id, document_id, governance):
+    stmt = _apply_scope(stmt, scope, Chunk.kb_id)
+    if governance:
+        # 只治理有效文档的当前版本；向量失败的切片不参与召回，但必须能被修复。
+        stmt = stmt.where(*conditions(scope, "chunk"), published_document(),
+                          Chunk.ingest_revision.is_not_distinct_from(Document.active_revision))
+    if keyword:
+        stmt = stmt.where(Chunk.content.contains(keyword, autoescape=True))
+    if kb_id:
+        stmt = stmt.where(Chunk.kb_id == kb_id)
+    if document_id:
+        stmt = stmt.where(Chunk.document_id == document_id)
+    return stmt
+
+
 @chunk_router.get("/chunks", summary="全局切片列表")
 def list_all_chunks(
     keyword: Optional[str] = None,
     kb_id: Optional[str] = None,
     document_id: Optional[str] = None,
+    issue: QualityIssue | None = None,
     vector_status: Optional[str] = None,
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
@@ -783,13 +809,9 @@ def list_all_chunks(
         Document, Chunk.document_id == Document.id).join(
         KnowledgeBase, Chunk.kb_id == KnowledgeBase.id)
 
-    stmt = _apply_scope(stmt, scope, Chunk.kb_id)
-    if keyword:
-        stmt = stmt.where(Chunk.content.contains(keyword))
-    if kb_id:
-        stmt = stmt.where(Chunk.kb_id == kb_id)
-    if document_id:
-        stmt = stmt.where(Chunk.document_id == document_id)
+    stmt = _chunk_query(stmt, scope, keyword, kb_id, document_id, issue is not None)
+    if issue and issue != "all":
+        stmt = stmt.where(_ISSUES[issue])
     if vector_status:
         stmt = stmt.where(Chunk.vector_status == vector_status)
 
@@ -823,24 +845,34 @@ def update_chunk_content(
     return _chunk_out(updated)
 
 
+@chunk_router.post("/chunks/{chunk_id}/retry-vector", response_model=ChunkOut, summary="重试当前版本的失败向量")
+def retry_chunk_vector(chunk_id: str, db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+    stmt = select(Chunk).join(Document).where(Chunk.id == chunk_id)
+    chunk = db.scalar(_chunk_query(stmt, scope, None, None, None, True))
+    if not chunk:
+        raise NotFoundError("chunk", chunk_id)
+    event(db, scope.user_id, "chunk.retry_vector", chunk.id)
+    return _chunk_out(retry_vector(db, chunk))
+
+
 @chunk_router.get("/chunks/stats", summary="切片统计")
 def chunk_stats(
+    governance: bool = False,
+    keyword: str | None = None,
+    kb_id: str | None = None,
+    document_id: str | None = None,
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(current_scope),
 ):
     # 切片是最大的表（实测近 4000 行，每行还带 content / search_text 两个 Text 字段），
     # 统计必须走 SQL 条件聚合，不能把整表实体拉进内存再在 Python 里数
-    ready = Chunk.vector_status == "ready"
     stmt = select(
         func.count(Chunk.id),
-        func.sum(case((ready, 1), else_=0)),
-        func.sum(case((Chunk.vector_status == "failed", 1), else_=0)),
-        func.sum(case((Chunk.vector_status == "pending", 1), else_=0)),
-        func.sum(case((and_(ready, Chunk.quality_score > 0, Chunk.quality_score < 0.5), 1), else_=0)),
-        func.sum(case((and_(ready, func.coalesce(Chunk.hit_count, 0) == 0), 1), else_=0)),
-        func.avg(case((ready, Chunk.quality_score), else_=None)),
+        func.count(case((_READY, 1))),
+        *(func.count(case((_ISSUES[key], 1))) for key in ("failed", "pending", "low_quality", "never_hit")),
+        func.avg(case((_READY, Chunk.quality_score), else_=None)),
     ).select_from(Chunk).join(Document, Chunk.document_id == Document.id)
-    stmt = _apply_scope(stmt, scope, Chunk.kb_id)
+    stmt = _chunk_query(stmt, scope, keyword, kb_id, document_id, governance)
     total, ready_n, failed, pending, low_quality, never_hit, avg_quality = db.execute(stmt).one()
     return {
         "total": total or 0,
