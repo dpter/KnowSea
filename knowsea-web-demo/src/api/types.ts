@@ -532,3 +532,20 @@ export interface UploadCapabilities {
   max_batch_mb: number
   max_files: number
 }
+
+export interface Usage {
+  calls: number
+  tokens: number
+  cost: number | null
+  unpriced: number
+}
+export interface Rate { model: string; input_price: number; output_price: number }
+export interface BillingReport {
+  summary: Usage
+  models: (Usage & { name: string })[]
+  trend: (Usage & { name: string })[]
+  users: (Usage & { name: string })[]
+  departments: (Usage & { name: string })[]
+  rates: Rate[]
+  options: string[]
+}

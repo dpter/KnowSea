@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from app.api import (
     access,
     auth,
+    billing,
     chat,
     connectors,
     evaluation,
@@ -20,6 +21,7 @@ from app.api import (
 
 api_router = APIRouter()
 api_router.include_router(auth.router)
+api_router.include_router(billing.router)
 api_router.include_router(access.router)
 api_router.include_router(models.router)
 api_router.include_router(workbench.router)

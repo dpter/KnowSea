@@ -249,6 +249,8 @@ test('菜单与默认入口区分问答、阅读、复核和系统管理；系�
   const reader = navigation(['ask', 'read'], ['ask', 'read'])
   assert.equal(reader.allowed('/scene/chat/library'), true)
   assert.equal(reader.allowed('/data/knowledge/list'), false)
+  assert.equal(navigation(['billing'], []).allowed('/model/models/billing'), true)
+  assert.equal(navigation(['models'], []).allowed('/model/models/billing'), false)
   const review = navigation(['review'], ['review'])
   assert.equal(review.landing(), '/evaluation/feedback/queue')
   assert.equal(review.allowed('/evaluation/center/sets'), false)
@@ -383,4 +385,20 @@ test('搜索只采用最后一次请求的结果，删除当前会话同步清�
   assert.equal(chat.currentSessionId.value, '')
   assert.equal(chat.messages.value.length, 0)
   assert.equal(chat.sessions.value.length, 0)
+})
+
+test('成本统计区分免费和未知，修改草稿不覆盖历史单价', async t => {
+  const rates = [{ model: 'm', input_price: 0, output_price: 3 }]
+  let saved
+  const page = setupPage(t, 'BillingPage', { billingApi: {
+    report: async () => ({ rates, trend: [{ name: 'today', cost: null }] }), rate: async body => { saved = body },
+  } })
+  await page.load()
+  assert.equal(page.money(null), '—')
+  assert.equal(page.money(0), '¥0.000000')
+  page.choose('m')
+  page.draft.value.output_price = 5
+  assert.equal(rates[0].output_price, 3)
+  await page.save()
+  assert.deepEqual(saved, { model: 'm', input_price: 0, output_price: 5 })
 })

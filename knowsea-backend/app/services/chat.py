@@ -47,6 +47,7 @@ from app.schemas.chat import (
 )
 from app.schemas.retrieval import RetrievedChunk, SearchRequest
 from app.services import access as acl
+from app.services.billing import record_answer
 from app.services import retrieval_config
 from app.services.query_understanding import QueryPlan, understand
 from app.services.retrieval import retriever
@@ -463,6 +464,7 @@ def _persist(
     if access and 'tiers' in access.extra:
         db.add(MessageOrigin(message_id=assistant_id, user_id=access.user_id, document_ids=sorted(docs)))
         acl.event(db,access.user_id,'chat.answer',assistant_id,documents=sorted(docs))
+    record_answer(db, assistant_id, access, model, token, breakdown)
     if hit_ids:
         # 命中按检索结果（含拒答前的候选）去重，和消息原子提交。
         db.execute(update(Chunk).where(Chunk.id.in_(hit_ids))

@@ -7,6 +7,7 @@
 """
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
@@ -17,6 +18,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -564,3 +566,24 @@ class TaskAuthority(Base):
     task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(64))
     action: Mapped[str] = mapped_column(String(32))
+
+
+class TokenRate(TimestampMixin, Base):
+    __tablename__ = 'token_rates'
+    __table_args__ = TABLE_OPTIONS
+    model: Mapped[str] = mapped_column(String(128), primary_key=True)
+    input_price: Mapped[Decimal] = mapped_column(Numeric(16, 6))
+    output_price: Mapped[Decimal] = mapped_column(Numeric(16, 6))
+
+
+class AnswerUsage(Base):
+    """与助手消息同事务存储当时的组织归属与计价快照。"""
+    __tablename__ = 'answer_usage'
+    __table_args__ = TABLE_OPTIONS
+    message_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    department: Mapped[Optional[str]] = mapped_column(String(128))
+    input_tokens: Mapped[Optional[int]] = mapped_column(Integer)
+    output_tokens: Mapped[Optional[int]] = mapped_column(Integer)
+    input_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(16, 6))
+    output_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(16, 6))
+    cost: Mapped[Optional[Decimal]] = mapped_column(Numeric(26, 12))

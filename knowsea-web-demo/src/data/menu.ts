@@ -5,7 +5,7 @@ import {
   User, Key, HomeFilled, Search, Operation, Aim, Collection, Reading,
   Bell, Folder, Promotion, InfoFilled, MagicStick, PieChart, Management as Server,
   Download, EditPen, View, Delete, Plus, CircleCheck, WarningFilled,
-  Timer, Coin, Compass, Sort, Guide as Code, Menu as MenuIcon
+  DataLine, Timer, Coin, Compass, Sort, Guide as Code, Menu as MenuIcon
 } from '@element-plus/icons-vue'
 
 export const iconMap: Record<string, any> = {
@@ -15,7 +15,7 @@ export const iconMap: Record<string, any> = {
   User, Key, HomeFilled, Search, Operation, Aim, Collection, Reading,
   Bell, Folder, Promotion, InfoFilled, MagicStick, PieChart, Server,
   Download, EditPen, View, Delete, Plus, CircleCheck, WarningFilled,
-  Timer, Coin, Compass, Sort, Code, MenuIcon
+  DataLine, Timer, Coin, Compass, Sort, Code, MenuIcon
 }
 
 export interface PageItem {
@@ -81,6 +81,7 @@ export const menuGroups: MenuGroup[] = [
         { id: 'embedding', title: 'Embedding', icon: 'Aim' },
         { id: 'rerank', title: '重排模型', icon: 'Sort' },
         { id: 'vectorstore', title: '向量库配置', icon: 'Server' },
+        { id: 'billing', title: '成本统计', icon: 'DataLine', view: 'billing' },
       ] },
       { id: 'guard', title: '安全护栏', icon: 'Lock', pages: [
         { id: 'response', title: '应答策略', icon: 'InfoFilled' },

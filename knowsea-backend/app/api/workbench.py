@@ -12,6 +12,8 @@ from app.core.config import settings
 from app.db.base import get_db
 from app.db.models import ChatMessage, Chunk, Document, Feedback, KnowledgeBase
 from app.db.publication import published_chunk
+from app.services.billing import usage_query, totals
+from app.services.access import can
 
 router = APIRouter(prefix="/workbench", tags=["workbench"])
 
@@ -48,9 +50,11 @@ def overview(
     )).one()
     # 没有反馈就如实回 null，不能填一个 94.1 冒充真实满意度
     satisfaction = round(likes / (likes + dislikes) * 100, 1) if likes + dislikes else None
-    # 成本需要"真实 token 数 × 各模型单价"。token 现在已从接口 usage 取真值，
-    # 但单价还没接进模型注册表，算不出来就如实回 null，不报假数
     cost = None
+    if can(scope, 'billing'):
+        charges = totals(db.execute(usage_query(boundaries[-2], boundaries[-1])).one())
+        if not charges['unpriced']:
+            cost = charges['cost']
 
     return {
         "data": {

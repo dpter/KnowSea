@@ -2,6 +2,7 @@
 
 import { del, get, patch, post, postForm, put, request, requestResponse } from './client'
 import type {
+  BillingReport, Rate,
   SessionSummary, FavoriteItem, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
   IngestJob, InstanceTestResult, KnowledgeBase, KnowledgeBaseInput, KnowledgeBaseListItem, ModelChange, ModelInstance, ModelProvider, ModelRoute,
@@ -185,4 +186,9 @@ export const connectorApi = {
   sync: (id: string) => post<SyncRunItem>(`/connectors/${id}/sync`, {}),
   syncRuns: (connectorId?: string) => get<SyncRunItem[]>('/connectors/sync-runs', connectorId ? { connector_id: connectorId } : undefined),
   syncStats: () => get<SyncStats>('/connectors/sync-stats'),
+}
+
+export const billingApi = {
+  report: (days: number) => get<BillingReport>('/billing', { days }),
+  rate: (body: Rate) => put('/billing/rate', body),
 }

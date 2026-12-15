@@ -11,6 +11,7 @@ import logging
 from typing import Any
 
 from fastapi import Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -92,7 +93,8 @@ def _validation_details(exc: RequestValidationError) -> list[dict[str, Any]]:
         context = item.get("ctx")
         if isinstance(context, dict) and "error" in context:
             item = {**item, "ctx": {key: value for key, value in context.items() if key != "error"}}
-        details.append(item)
+        # 限制值可能是 Decimal；不回显密钥、模型测试正文等原始入参。
+        details.append(jsonable_encoder({k: v for k, v in item.items() if k != 'input'}))
     return details
 
 

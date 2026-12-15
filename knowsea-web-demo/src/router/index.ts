@@ -15,6 +15,7 @@ const viewComponents: Record<string, () => Promise<any>> = {
   upload: () => import('@/views/UploadPage.vue'),
   retrieval: () => import('@/views/RetrievalConfigPage.vue'),
   modelLlm: () => import('@/views/ModelManagePage.vue'),
+  billing: () => import('@/views/BillingPage.vue'),
   chunkManage: () => import('@/views/ChunkManagePage.vue'),
   knowledgeBaseList: () => import('@/views/KnowledgeBaseListPage.vue'),
   documentManage: () => import('@/views/DocumentManagePage.vue'),
