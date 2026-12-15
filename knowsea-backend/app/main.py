@@ -65,12 +65,14 @@ def initialize_directory(db):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """建表、迁移账号范围，再启动任务恢复和后台工作线程。"""
+    from app.services.monitoring import ensure_rules, run_monitor
     from app.services.profiles import ensure_bindings
 
     init_db()
     with SessionLocal() as db:
         initialize_directory(db)
         seed_models(db)
+        ensure_rules(db)
         ensure_bindings(db)
         db.commit()
     # 补算历史切片质量分、恢复上次被中断的入库任务；任何失败都不影响启动
@@ -87,7 +89,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     stop_workers = threading.Event()
     workers = [
         threading.Thread(target=target, args=(stop_workers,), name=name, daemon=True)
-        for name, target in (("connector-scheduler", run_scheduler),
+        for name, target in (("alert-monitor", run_monitor), ("connector-scheduler", run_scheduler),
                              ("job-recovery", recovery_loop), ("evaluation-worker", run_worker))
     ]
     for worker in workers:

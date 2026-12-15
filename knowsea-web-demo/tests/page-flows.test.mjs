@@ -251,6 +251,8 @@ test('菜单与默认入口区分问答、阅读、复核和系统管理；系�
   assert.equal(reader.allowed('/data/knowledge/list'), false)
   assert.equal(reader.allowed('/data/jobs/quality'), false)
   assert.equal(navigation(['read'], ['chunk']).allowed('/data/jobs/quality'), true)
+  assert.equal(navigation(['monitor'], []).allowed('/system/settings/alerts'), true)
+  assert.equal(navigation(['overview'], []).allowed('/system/settings/alerts'), false)
   for (const path of ['/model/models/embedding', '/model/models/rerank']) {
     assert.equal(navigation(['models'], []).allowed(path), true)
     assert.equal(reader.allowed(path), false)
@@ -449,6 +451,23 @@ test('重排使用已保存策略，按分数排序仍对应原候选', async t 
   await page.infer()
   assert.deepEqual(calls[1].passages, ['候选一', '候选二'])
   assert.equal(page.ranking.value[0].text, '候选二')
+})
+
+test('观测告警设置只保存当前规则，不提前修改采集快照', async t => {
+  let config
+  const metric = { metric: 'latency', threshold: 10000, enabled: true, checked_at: new Date().toISOString() }
+  const page = setupPage(t, 'AlertsPage', { monitoringApi: {
+    snapshot: async () => ({ metrics: [metric], active: [], history: [], total: 0 }),
+    configure: async (name, data) => { config = { name, ...data } },
+  } })
+  await page.load()
+  page.editing.value = true
+  page.draft.value = { ...metric, threshold: 5000 }
+  assert.equal(page.snapshot.value.metrics[0].threshold, 10000)
+  await page.save()
+  assert.deepEqual(config, { name: 'latency', threshold: 5000, enabled: true })
+  assert.equal(page.editing.value, false)
+  assert.equal(page.stale.value, false)
 })
 
 test('修改连接器名称不丢失 Cron，调度中心仅请求已授权的数据并按失败记录重试', async t => {

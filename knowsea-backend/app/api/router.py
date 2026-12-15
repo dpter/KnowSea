@@ -15,6 +15,7 @@ from app.api import (
     feedback,
     knowledge,
     models,
+    monitoring,
     retrieval,
     vectors,
     workbench,
@@ -26,6 +27,7 @@ api_router.include_router(billing.router)
 api_router.include_router(vectors.router)
 api_router.include_router(access.router)
 api_router.include_router(models.router)
+api_router.include_router(monitoring.router)
 api_router.include_router(workbench.router)
 api_router.include_router(knowledge.chunk_router)
 api_router.include_router(knowledge.job_list_router)

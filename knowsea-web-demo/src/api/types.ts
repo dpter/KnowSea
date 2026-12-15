@@ -562,6 +562,35 @@ export interface InferenceResult {
   scores?: number[]
 }
 
+export interface AlertMetric {
+  metric: string
+  label: string
+  unit: string
+  threshold: number
+  enabled: boolean
+  value: number | null
+  checked_at: string | null
+}
+export interface Incident {
+  id: string
+  metric: string
+  threshold: number
+  peak: number
+  opened_at: string
+  acknowledged_by: string | null
+  acknowledged_at: string | null
+  closed_at: string | null
+  close_reason: 'disabled' | 'no_data' | 'recovered' | null
+}
+export interface MonitoringSnapshot {
+  webhook: boolean
+  deliveries: Record<string, number>
+  metrics: AlertMetric[]
+  active: Incident[]
+  history: Incident[]
+  total: number
+}
+
 export interface Usage {
   calls: number
   tokens: number

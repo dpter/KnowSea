@@ -21,8 +21,8 @@ from app.db.models import (ChatMessage, ChatSession, Chunk, Connector, Document,
                            ModelChangeLog, ResourceGrant, SyncRun, TaskAuthority, User)
 from app.main import app
 from app.schemas.retrieval import SearchRequest
-from app.services import billing, connectors, profiles, sync_scheduler, vector_admin
-from app.db.models import IndexRun, Membership, DirectoryNode
+from app.services import billing, connectors, monitoring, profiles, sync_scheduler, vector_admin
+from app.db.models import AlertDelivery, IndexRun, Membership, DirectoryNode
 from app.services.access import bootstrap, resolve
 from app.services.model_tuning import embedding_batch
 from app.services.retrieval import retriever
@@ -43,6 +43,7 @@ class OperationsTests(TestCase):
                         ResourceGrant(id='grant', principal='user:u', kb_id='k', tier='manage')])
         with self.sessions() as db:
             bootstrap(db)
+            monitoring.ensure_rules(db)
             from app.services.profiles import ensure_bindings
             ensure_bindings(db)
             db.commit()
@@ -53,7 +54,8 @@ class OperationsTests(TestCase):
                 yield db
 
         self.enterContext(patch.dict(app.dependency_overrides, {current_scope: lambda: self.scope, get_db: database}))
-        self.enterContext(patch.multiple(settings, retrieval_models_root='', milvus_metric_type='COSINE', auth_enabled=True, vector_store='keyword', rerank_enabled=True,
+        self.enterContext(patch.object(monitoring, 'probes', return_value={}))
+        self.enterContext(patch.multiple(settings, alert_webhook_url='', retrieval_models_root='', milvus_metric_type='COSINE', monitor_model_url='', auth_enabled=True, vector_store='keyword', rerank_enabled=True,
                                          connector_allowed_roots=str(self.root), embedding_dim=2, milvus_hybrid=True))
         self.enterContext(patch.object(sync_scheduler, 'SessionLocal', self.sessions))
         self.enterContext(patch.object(connectors, 'SessionLocal', self.sessions))
@@ -217,6 +219,60 @@ class OperationsTests(TestCase):
             self.assertFalse(self.client.post(url + '/test', json=payload).json()['ok'])
             load.return_value.compute_score.return_value = [0.8, 0.1]
             self.assertEqual(self.client.post(url + '/test', json=payload).json()['scores'], [0.8, 0.1])
+
+    def test_alert_threshold_ack_recovery_and_recurrence(self):
+        url = 'monitoring'
+        with self.sessions.begin() as db:
+            db.add(IngestJob(id='bad', status='failed'))
+            db.add(IngestJob(id='old', status='failed', created_at=now() - timedelta(hours=2)))
+        self.client.put(url + '/rules/ingest_failed', json={'threshold': 1, 'enabled': True}).raise_for_status()
+        self.client.post(url + '/sample').raise_for_status()
+        data = self.client.get(url).json()
+        self.assertEqual(len(data['active']), 1)
+        incident = data['active'][0]
+        self.assertEqual(incident['peak'], 1)
+        ack = f"{url}/alerts/{incident['id']}/ack"
+        self.assertEqual(self.client.post(ack).status_code, 200)
+        self.assertEqual(self.client.post(ack).status_code, 409)
+        with self.sessions.begin() as db:
+            self.assertFalse(monitoring.sample(db))
+            db.get(IngestJob, 'bad').status = 'success'
+        self.client.post(url + '/sample').raise_for_status()
+        data = self.client.get(url).json()
+        self.assertFalse(data['active'])
+        self.assertEqual(data['history'][0]['acknowledged_by'], 'operator')
+        self.assertEqual(data['history'][0]['close_reason'], 'recovered')
+        with self.sessions.begin() as db:
+            db.get(IngestJob, 'bad').status = 'failed'
+        self.client.post(url + '/sample').raise_for_status()
+        self.assertNotEqual(self.client.get(url).json()['active'][0]['id'], incident['id'])
+        self.client.put(url + '/rules/ingest_failed', json={'threshold': 1, 'enabled': False}).raise_for_status()
+        data = self.client.get(url + '?size=1').json()
+        self.assertEqual((len(data['history']), data['total']), (1, 2))
+        self.assertEqual(data['history'][0]['close_reason'], 'disabled')
+
+    def test_latency_null_is_not_zero_and_missing_samples_are_not_recovery(self):
+        with self.sessions.begin() as db:
+            db.add(ChatSession(id='s', title='会话', user='u'))
+            db.add(ChatMessage(id='answer', session_id='s', role='assistant', content='不应出现在告警', latency_ms=12000))
+        self.client.post('monitoring/sample').raise_for_status()
+        response = self.client.get('monitoring')
+        self.assertNotIn('不应出现在告警', response.text)
+        self.assertEqual(response.json()['active'][0]['metric'], 'latency')
+        with self.sessions.begin() as db:
+            db.get(ChatMessage, 'answer').created_at = now() - timedelta(hours=3)
+        self.client.post('monitoring/sample').raise_for_status()
+        result = self.client.get('monitoring').json()
+        self.assertIsNone(next(m['value'] for m in result['metrics'] if m['metric'] == 'latency'))
+        self.assertEqual(result['history'][0]['close_reason'], 'no_data')
+
+    def test_management_permissions_are_independent(self):
+        self.scope = AccessScope(user_id='r', kb_ids=[], extra={'permissions': ['overview'], 'tiers': {}})
+        for path in ['monitoring', 'models/runtime/embedding', 'models/runtime/rerank', 'connectors']:
+            self.assertEqual(self.client.get(path).status_code, 403)
+        self.scope.extra['permissions'].append('monitor')
+        self.assertEqual(self.client.get('monitoring').status_code, 200)
+        self.assertEqual(self.client.get('models/runtime/embedding').status_code, 403)
 
     def test_cost_snapshots_rates_dept_and_unknowns(self):
         def price(i, o):
@@ -401,6 +457,45 @@ class OperationsTests(TestCase):
         settings.vector_store = 'milvus'
         self.scope.extra['permissions'] = ['vectors']
         self.assertEqual(self.client.post('vectors/rebuild', json={'profile': 'other'}).status_code, 403)
+        self.assertEqual(self.client.post('monitoring/notify-test').status_code, 403)
+
+    def test_webhook_dedup_recovery_and_backoff(self):
+        settings.alert_webhook_url = 'https://test.invalid/secret'
+        def sample(value):
+            with self.sessions.begin() as db:
+                monitoring.sample(db, force=True, measurements={'model': value})
+        sample(1)
+        sample(1)
+        with patch.object(monitoring, 'send', return_value=False) as send:
+            monitoring.deliver(self.sessions)
+            monitoring.deliver(self.sessions)
+            send.assert_called_once()
+            self.assertNotIn('secret', str(send.call_args))
+            self.assertEqual(send.call_args.args[0]['phase'], 'opened')
+        with self.sessions.begin() as db:
+            row = db.scalars(select(AlertDelivery)).one()
+            self.assertEqual((row.status, row.attempts), ('pending', 1))
+            row.due_at = now() - timedelta(seconds=1)
+        with patch.object(monitoring, 'send', return_value=True) as send:
+            monitoring.deliver(self.sessions)
+            sample(0)
+            monitoring.deliver(self.sessions)
+            self.assertEqual([call.args[0]['phase'] for call in send.call_args_list], ['opened', 'recovered'])
+        result = self.client.get('monitoring')
+        self.assertNotIn('secret', result.text)
+        self.assertEqual(result.json()['deliveries'], {'sent': 2})
+
+    def test_db_outage_alert_does_not_require_db_and_recovers_once(self):
+        settings.alert_webhook_url = 'https://test.invalid/private'
+        watch = monitoring.DatabaseWatch()
+        with patch.object(monitoring, 'send', side_effect=[False, True, True]) as send:
+            for available in (True, False, False, False, True, True):
+                watch.update(available)
+        messages = [call.args[0] for call in send.call_args_list]
+        self.assertEqual([m['phase'] for m in messages], ['opened', 'opened', 'recovered'])
+        self.assertEqual(messages[0]['id'], messages[1]['id'])
+        self.assertEqual(messages[1]['incident_id'], messages[2]['incident_id'])
+        self.assertNotIn('private', str(messages))
 
     def test_milvus_inventory_is_scoped_and_failure_is_explicit(self):
         settings.vector_store = 'milvus'

@@ -2,7 +2,7 @@
 
 import { del, get, patch, post, postForm, put, request, requestResponse } from './client'
 import type {
-  BillingReport, Rate, VectorInventory, IndexRun, RetrievalModelKind, RuntimeModel, InferenceResult,
+  BillingReport, Rate, VectorInventory, IndexRun, MonitoringSnapshot, RetrievalModelKind, RuntimeModel, InferenceResult,
   SessionSummary, FavoriteItem, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
   IngestJob, InstanceTestResult, KnowledgeBase, KnowledgeBaseInput, KnowledgeBaseListItem, ModelChange, ModelInstance, ModelProvider, ModelRoute,
@@ -197,6 +197,14 @@ export const connectorApi = {
   sync: (id: string, retryOf?: string) => post<SyncRunItem>(`/connectors/${id}/sync${retryOf ? `?retry_of=${encodeURIComponent(retryOf)}` : ''}`, {}),
   syncRuns: (connectorId?: string) => get<SyncRunItem[]>('/connectors/sync-runs', connectorId ? { connector_id: connectorId } : undefined),
   syncStats: () => get<SyncStats>('/connectors/sync-stats'),
+}
+
+export const monitoringApi = {
+  test: () => post<{ok: boolean}>('/monitoring/notify-test', {}),
+  snapshot: (page: number, size: number) => get<MonitoringSnapshot>('/monitoring', { page, size }),
+  sample: () => post('/monitoring/sample', {}),
+  configure: (metric: string, body: { threshold: number; enabled: boolean }) => put(`/monitoring/rules/${metric}`, body),
+  acknowledge: (id: string) => post(`/monitoring/alerts/${id}/ack`, {}),
 }
 
 export const billingApi = {

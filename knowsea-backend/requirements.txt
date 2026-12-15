@@ -39,3 +39,4 @@ python-pptx>=0.6.23
 
 # 任务调度及本机资源采样
 croniter>=5,<7
+psutil>=5.9,<8

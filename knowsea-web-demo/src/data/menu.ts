@@ -142,7 +142,7 @@ export const menuGroups: MenuGroup[] = [
         { id: 'storage', title: '存储配置', icon: 'Coin' },
         { id: 'credentials', title: '凭证与调度', icon: 'Key' },
         { id: 'dictionary', title: '基础字典', icon: 'MenuIcon' },
-        { id: 'alerts', title: '观测告警', icon: 'Bell' },
+        { id: 'alerts', title: '观测告警', icon: 'Bell', view: 'alerts' },
       ] },
     ],
   },

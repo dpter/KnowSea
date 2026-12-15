@@ -44,6 +44,7 @@ CAPABILITIES = {
     "audit": "审计查询",
     "connectors": "连接器管理",
     "overview": "全局运营看板",
+    "monitor": "全局监控与告警管理",
     "billing": "问答费用统计与定价",
     "vectors": "全局向量库管理与重建",
 }
@@ -90,7 +91,7 @@ def bootstrap(db: Session):
         if not role:
             db.add(AccessRole(id=key, name=name, builtin=True, permissions=perms))
         elif key == "super" and role.builtin:
-            missing = [p for p in ("billing", "vectors") if p not in role.permissions]
+            missing = [p for p in ("monitor", "billing", "vectors") if p not in role.permissions]
             if missing:
                 role.permissions = [*role.permissions, *missing]
     if not db.get(DirectoryNode, "root"):

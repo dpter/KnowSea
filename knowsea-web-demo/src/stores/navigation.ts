@@ -11,6 +11,7 @@ export function allowed(path: string) {
   if (path.startsWith('/system/access/') || path.endsWith('/permissions/roles')) return can('directory')
   if (path.startsWith('/system/permissions/')) return auth.isAdmin.value || hasResource('manage')
   if (path.startsWith('/system/audit/')) return can('audit')
+  if (path === '/system/settings/alerts') return can('monitor')
   if (path === '/model/models/billing') return can('billing')
   if (path === '/model/models/vectorstore') return can('vectors')
   if (path === '/data/jobs/scheduler') return hasResource('connectors') || hasResource('retry') || can('vectors')

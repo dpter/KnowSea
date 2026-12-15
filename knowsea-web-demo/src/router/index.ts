@@ -21,6 +21,7 @@ const viewComponents: Record<string, () => Promise<any>> = {
   billing: () => import('@/views/BillingPage.vue'),
   vectors: () => import('@/views/VectorPage.vue'),
   scheduler: () => import('@/views/SchedulerPage.vue'),
+  alerts: () => import('@/views/AlertsPage.vue'),
   chunkManage: () => import('@/views/ChunkManagePage.vue'),
   knowledgeBaseList: () => import('@/views/KnowledgeBaseListPage.vue'),
   documentManage: () => import('@/views/DocumentManagePage.vue'),

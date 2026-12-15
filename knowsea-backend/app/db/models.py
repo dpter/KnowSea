@@ -583,6 +583,31 @@ class ModelTuning(TimestampMixin, Base):
     updated_by: Mapped[str] = mapped_column(String(64))
 
 
+class AlertRule(TimestampMixin, Base):
+    __tablename__ = "alert_rules"
+    __table_args__ = TABLE_OPTIONS
+    metric: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    threshold: Mapped[int] = mapped_column(Integer)
+    last_value: Mapped[Optional[float]] = mapped_column(Float)
+    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    incident_id: Mapped[Optional[str]] = mapped_column(String(64))
+
+
+class AlertIncident(Base):
+    __tablename__ = "alert_incidents"
+    __table_args__ = TABLE_OPTIONS
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    metric: Mapped[str] = mapped_column(String(32), index=True)
+    threshold: Mapped[int] = mapped_column(Integer)
+    opened_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    peak: Mapped[float] = mapped_column(Float)
+    acknowledged_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    acknowledged_by: Mapped[Optional[str]] = mapped_column(String(64))
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)
+    close_reason: Mapped[Optional[str]] = mapped_column(String(20))
+
+
 class TokenRate(TimestampMixin, Base):
     __tablename__ = 'token_rates'
     __table_args__ = TABLE_OPTIONS
@@ -637,3 +662,14 @@ class IndexRun(TimestampMixin, Base):
     total: Mapped[int] = mapped_column(Integer, default=0)
     written: Mapped[int] = mapped_column(Integer, default=0)
     message: Mapped[Optional[str]] = mapped_column(String(200))
+
+
+class AlertDelivery(Base):
+    __tablename__ = 'alert_deliveries'
+    __table_args__ = TABLE_OPTIONS
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    incident_id: Mapped[str] = mapped_column(String(64), index=True)
+    phase: Mapped[str] = mapped_column(String(16))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default='pending')
+    due_at: Mapped[datetime] = mapped_column(DateTime, index=True)
