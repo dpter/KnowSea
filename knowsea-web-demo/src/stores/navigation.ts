@@ -3,6 +3,8 @@ import { flatRoutes, homePath } from '@/data/menu'
 
 export function allowed(path: string) {
   if (path === homePath) return can('overview')
+  // 无业务视图且未绑定实时数据的配置页不作为可操作菜单开放。
+  if (!flatRoutes.some(r => r.path === path && r.view)) return false
   if (path === '/scene/chat/library') return hasResource('read')
   if (path === '/scene/chat/history') return true
   if (path.startsWith('/scene/chat/')) return can('ask') || hasResource('ask')

@@ -93,8 +93,7 @@ function onAction(action: string) {
 }
 
 function onSubmit(section: FormSection, idx: number) {
-  ElMessage.success(`${section.submitText || '保存'}成功（演示数据已模拟提交）`)
-  console.log('form values', idx, formMap[idx])
+  ElMessage.info('功能尚未开放，未保存任何配置。')
 }
 
 const stepStatus = (s?: string) => s === 'finish' ? 'finish' : s === 'process' ? 'process' : s === 'error' ? 'error' : 'wait'

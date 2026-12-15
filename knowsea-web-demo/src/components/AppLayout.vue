@@ -3,8 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  Fold, Expand, Search, Bell, FullScreen, ArrowDown, SwitchButton,
-  Setting, UserFilled, HomeFilled, Close
+  Fold, Expand, FullScreen, ArrowDown, SwitchButton,
+  UserFilled, HomeFilled, Close
 } from '@element-plus/icons-vue'
 import { menuGroups, iconMap } from '@/data/menu'
 import { auth } from '@/stores/auth'
@@ -105,7 +105,6 @@ async function logout() {
 
 function onCommand(cmd: string) {
   if (cmd === 'logout') logout()
-  else if (cmd === 'settings') router.push('/system/settings/storage')
   else if (cmd === 'profile') ElMessage.info(`${auth.username.value} · 允许密级：${auth.user.value?.securityLevels?.join('、') || '未设置'}`)
 }
 </script>
@@ -171,11 +170,8 @@ function onCommand(cmd: string) {
         </div>
         <div class="header-right">
           <el-tag v-if="backendOnline !== null" :type="backendOnline ? 'success' : 'warning'" effect="light" size="small">
-            {{ backendOnline ? 'API 在线' : '演示模式' }}
+            {{ backendOnline ? 'API 在线' : '后端离线' }}
           </el-tag>
-          <el-tooltip content="全局搜索（演示）" placement="bottom">
-            <el-icon class="header-icon"><component :is="Search" /></el-icon>
-          </el-tooltip>
           <el-tooltip content="全屏" placement="bottom">
             <el-icon class="header-icon" @click="toggleFullscreen"><component :is="FullScreen" /></el-icon>
           </el-tooltip>
@@ -192,7 +188,6 @@ function onCommand(cmd: string) {
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="profile"><el-icon><component :is="UserFilled" /></el-icon> 个人信息</el-dropdown-item>
-                <el-dropdown-item v-if="auth.isAdmin.value" command="settings"><el-icon><component :is="Setting" /></el-icon> 系统设置</el-dropdown-item>
                 <el-dropdown-item command="logout" divided><el-icon><component :is="SwitchButton" /></el-icon> 退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
