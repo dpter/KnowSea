@@ -1,13 +1,16 @@
 <script setup lang="ts">
+import AnswerMarkdown from '@/components/AnswerMarkdown.vue'
+import DocumentPreview from '@/components/DocumentPreview.vue'
+import type { FavoriteItem } from '@/api/types'
 import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { iconMap } from '@/data/menu'
 import { chatApi } from '@/api'
 import { checkBackend } from '@/api/client'
 import { imgUrl } from '@/api/urls'
 
-interface Citation { doc: string; loc: string; quote: string; score: string; images?: string[] }
+interface Citation { documentId: string; chunkId: string; doc: string; loc: string; quote: string; score: string; images?: string[] }
 interface TraceStep { name: string; detail: string; cost: string }
 interface Message {
   id: string
@@ -15,6 +18,10 @@ interface Message {
   content: string
   time: string
   thinking?: boolean
+  stopped?: boolean
+  kb?: string
+  favorite?: boolean
+  saving?: boolean
   citations?: Citation[]
   feedback?: string
   refused?: boolean
@@ -31,6 +38,7 @@ const input = ref('')
 const messagesRef = ref<HTMLElement | null>(null)
 const drawer = ref(false)
 const activeMessage = ref<Message | null>(null)
+const imagePreview = ref<{ urls: string[]; index: number } | null>(null)
 let nextLocalId = 0
 const historyLoading = ref(false)
 const busy = computed(() => historyLoading.value || messages.value.some(m => m.thinking))
@@ -46,12 +54,106 @@ const sessions = ref<SessionItem[]>([])
 const sessionPage = ref(0)
 const sessionTotal = ref(0)
 const listing = ref(false)
+const keyword = ref('')
+const preview = ref<InstanceType<typeof DocumentPreview>>()
+const favoritesVisible = ref(false)
+const favorites = ref<FavoriteItem[]>([])
+const favoritesTotal = ref(0)
+const favoritesPage = ref(1)
+const favoritesBusy = ref(false)
+const generating = ref(false)
+let appliedKeyword = ''
+let listSeq = 0
+let favoriteSeq = 0
+let controller: AbortController | undefined
+onBeforeUnmount(() => { reqSeq++; controller?.abort() })
+
+async function renameSession(session: SessionItem) {
+  try {
+    const { value } = await ElMessageBox.prompt('输入会话标题', '重命名会话', {
+      inputValue: session.title, inputValidator: v => !!v?.trim() && v.trim().length <= 120 || '请输入 1 至 120 字',
+    })
+    session.title = (await chatApi.rename(session.id, value.trim())).title
+    if (appliedKeyword) await searchSessions()
+  } catch (e: any) { if (e?.message) ElMessage.error(e.message) }
+}
+
+async function removeSession(session: SessionItem) {
+  try {
+    await ElMessageBox.confirm(`将「${session.title}」从会话记录和收藏中移除？已提交的复核记录会保留。`, '删除会话', {
+      confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning',
+    })
+    await chatApi.remove(session.id)
+    if (currentSessionId.value === session.id) newSession()
+    await searchSessions()
+  } catch (e: any) { if (e?.message) ElMessage.error(e.message) }
+}
+
+async function searchSessions() {
+  appliedKeyword = keyword.value.trim()
+  listSeq++
+  listing.value = false
+  sessionPage.value = sessionTotal.value = 0
+  sessions.value = []
+  await loadSessions()
+}
+
+async function loadFavorites(page = 1) {
+  const seq = ++favoriteSeq
+  favoritesVisible.value = favoritesBusy.value = true
+  try {
+    const result = await chatApi.favorites(page)
+    if (seq !== favoriteSeq) return
+    favorites.value = result.items
+    favoritesTotal.value = result.total
+    favoritesPage.value = page
+  } catch (e: any) { if (seq === favoriteSeq) ElMessage.error(e.message) }
+  finally { if (seq === favoriteSeq) favoritesBusy.value = false }
+}
+
+async function openFavorite(item: FavoriteItem) {
+  favoritesVisible.value = false
+  const session = sessions.value.find(s => s.id === item.session_id)
+  await selectSession(session ?? { id: item.session_id, title: item.title, active: true, time: '' })
+  if (item.session_id !== currentSessionId.value) return
+  await nextTick()
+  document.getElementById(`message-${item.id}`)?.scrollIntoView({ block: 'center' })
+}
+
+async function toggleFavorite(msg: Message) {
+  if (msg.saving) return
+  msg.saving = true
+  try {
+    await chatApi.favorite(currentSessionId.value, msg.id, !msg.favorite)
+    msg.favorite = !msg.favorite
+  } catch (e: any) { ElMessage.error(e.message) }
+  finally { msg.saving = false }
+}
+
+async function copyAnswer(content: string) {
+  try {
+    await navigator.clipboard.writeText(content)
+    ElMessage.success('回答已复制')
+  } catch { ElMessage.warning('无法访问剪贴板，请选中回答后手动复制') }
+}
+
+function regenerate(msg: Message) {
+  const index = messages.value.indexOf(msg)
+  const question = messages.value[index - 1]
+  if (question?.role === 'user') return send(question.content, msg.kb ?? '')
+}
+
+function stop() {
+  controller?.abort()
+}
 
 async function loadSessions() {
   if (listing.value) return
+  const seq = ++listSeq
   listing.value = true
   try {
-    const page = await chatApi.sessionPage(sessionPage.value + 1, 20)
+    const page = await chatApi.sessionPage(sessionPage.value + 1, 20, false, appliedKeyword || undefined)
+    if (seq !== listSeq) return
     const known = new Set(sessions.value.map(item => item.id))
     sessions.value.push(...page.items.filter(s => !known.has(s.id)).map(s => ({
       id: s.id, title: s.title, active: s.id === currentSessionId.value,
@@ -60,9 +162,9 @@ async function loadSessions() {
     sessionPage.value = page.page
     sessionTotal.value = page.total
   } catch (error: any) {
-    ElMessage.error(`会话列表加载失败：${error.message}`)
+    if (seq === listSeq) ElMessage.error(`会话列表加载失败：${error.message}`)
   } finally {
-    listing.value = false
+    if (seq === listSeq) listing.value = false
   }
 }
 const messages = ref<Message[]>([])
@@ -78,24 +180,33 @@ async function scrollBottom() {
   if (messagesRef.value) messagesRef.value.scrollTop = messagesRef.value.scrollHeight
 }
 
-async function send(question?: string) {
+async function send(question?: string, knowledge = kb.value) {
   const q = (question ?? input.value).trim()
   if (!q || busy.value) return
   const seq = reqSeq
-  input.value = ''
+  if (question === undefined) input.value = ''
+  const run = new AbortController()
+  controller = run
+  generating.value = true
   // 临时键不与服务端消息共用命名空间，直接更新本轮占位对象。
   const user = reactive<Message>({ id: `local-${++nextLocalId}`, role: 'user', content: q, time: now() })
-  const msg = reactive<Message>({ id: `local-${++nextLocalId}`, role: 'assistant', content: '', time: now(), thinking: true })
+  const msg = reactive<Message>({ id: `local-${++nextLocalId}`, role: 'assistant', content: '', time: now(), thinking: true, kb: knowledge })
   messages.value.push(user, msg)
   scrollBottom()
   try {
     // 检索、接地性判断、引用和轨迹全部来自后端，失败时不再本地编造答案
     const result = await chatApi.completions({
       question: q,
-      knowledge_base_ids: kb.value ? [kb.value] : [],
+      knowledge_base_ids: knowledge ? [knowledge] : [],
       session_id: currentSessionId.value || undefined,
       top_k: 8,
-    })
+    }, part => {
+      if (seq !== reqSeq || run.signal.aborted) return
+      const el = messagesRef.value
+      const atEnd = el && el.scrollHeight - el.scrollTop - el.clientHeight < 80
+      msg.content += part
+      if (atEnd) scrollBottom()
+    }, run.signal)
     if (seq !== reqSeq) return // 等待期间用户已切换 / 新建会话，此响应已过期
     apiOnline.value = true
     user.id = result.user_message_id
@@ -103,7 +214,7 @@ async function send(question?: string) {
     msg.content = result.answer
     msg.refused = result.refused
     msg.citations = result.citations.map(c => ({
-      doc: c.document_title,
+      documentId: c.document_id, chunkId: c.chunk_id, doc: c.document_title,
       loc: c.loc,
       quote: c.content,
       score: c.score.toFixed(2),
@@ -114,32 +225,37 @@ async function send(question?: string) {
       // 首轮成功后后端才创建会话：记住真实 id，并把新会话补进左侧列表
       currentSessionId.value = result.session_id
       sessions.value.forEach(s => { s.active = false })
-      sessionTotal.value++
-      sessions.value.unshift({ id: result.session_id, title: q, time: '刚刚', active: true })
+      if (appliedKeyword) {
+        keyword.value = ''
+        void searchSessions()
+      } else {
+        sessionTotal.value++
+        sessions.value.unshift({ id: result.session_id, title: q.slice(0, 24), time: '刚刚', active: true })
+      }
     }
   } catch (e: any) {
     if (seq !== reqSeq) return
-    apiOnline.value = false
+    if (run.signal.aborted) {
+      msg.stopped = true
+      return
+    }
+    msg.content = ''
+    if (e?.status === 0) apiOnline.value = false
     msg.error = e?.message || '请求失败，请确认后端服务是否可用'
     ElMessage.error(`问答请求失败：${msg.error}`)
     console.warn('[knowsea] chat API 调用失败：', e)
   } finally {
+    if (controller === run) { controller = undefined; generating.value = false }
     msg.thinking = false
     if (seq === reqSeq) scrollBottom()
   }
 }
 
-const feedbackMap: Record<string, 'like' | 'dislike' | 'correct' | 'miss'> = {
-  '赞': 'like', '踩': 'dislike', '纠错': 'correct', '转人工': 'dislike',
+const feedbackMap: Record<string, 'like' | 'dislike' | 'correct' | 'miss' | 'handoff'> = {
+  '赞': 'like', '踩': 'dislike', '纠错': 'correct', '转人工': 'handoff',
 }
 
 async function feedback(msg: Message, type: string) {
-  // 收藏只是本地标记，不调后端，其余类型必须等接口成功才提示已记录
-  if (type === '收藏') {
-    msg.feedback = type
-    ElMessage.success(`已记录反馈：${type}`)
-    return
-  }
   const mapped = feedbackMap[type]
   const sessionId = currentSessionId.value
   if (!mapped || !sessionId) return
@@ -168,7 +284,7 @@ async function feedback(msg: Message, type: string) {
       issue_type: type === '转人工' ? '转人工' : undefined,
     })
     apiOnline.value = true
-    msg.feedback = type
+    if (type !== '转人工') msg.feedback = type
     ElMessage.success(type === '纠错' || type === '转人工' ? '已进入复核队列，感谢反馈' : `已记录反馈：${type}`)
   } catch (e: any) {
     apiOnline.value = false
@@ -182,7 +298,11 @@ async function feedback(msg: Message, type: string) {
 function newSession() {
   reqSeq++ // 让旧会话仍在途的请求作废
   historyLoading.value = false
+  controller?.abort()
+  controller = undefined
+  generating.value = false
   drawer.value = false
+  imagePreview.value = null
   currentSessionId.value = ''
   messages.value = []
   sessions.value.forEach(s => { s.active = false })
@@ -192,7 +312,11 @@ function newSession() {
 async function selectSession(session: SessionItem) {
   const seq = ++reqSeq
   historyLoading.value = true
+  controller?.abort()
+  controller = undefined
+  generating.value = false
   drawer.value = false
+  imagePreview.value = null
   sessions.value.forEach(s => { s.active = s.id === session.id })
   currentSessionId.value = session.id
   messages.value = [] // 先清空，避免加载期间仍显示上一个会话的消息
@@ -203,10 +327,11 @@ async function selectSession(session: SessionItem) {
     messages.value = list.map(m => ({
       id: m.id,
       role: m.role,
+      favorite: !!m.favorite, kb: m.kb_id ?? '',
       content: m.content,
       time: fmtTime(m.created_at),
       citations: (m.citations || []).map((c: any) => ({
-        doc: c.document_title || c.doc, loc: c.loc, quote: c.content || '', score: String(c.score),
+        documentId: c.document_id, chunkId: c.chunk_id, doc: c.document_title || c.doc, loc: c.loc, quote: c.content || '', score: String(c.score),
         images: c.images || [],
       })),
       trace: (m.trace || []).map((t: any) => ({
@@ -252,6 +377,12 @@ onMounted(async () => {
   }
 })
 
+function previewImage(message: Message, src: string) {
+  const paths = [...new Set(message.citations?.flatMap(c => c.images ?? []))]
+  const index = paths.indexOf(src)
+  if (index !== -1) imagePreview.value = { urls: paths.map(imgUrl), index }
+}
+
 function openTrace(msg?: Message) {
   if (!msg) {
     ElMessage.info('当前会话暂无可查看的命中轨迹')
@@ -262,7 +393,7 @@ function openTrace(msg?: Message) {
 }
 
 function showLatestTrace() {
-  const latest = [...messages.value].reverse().find(m => m.role === 'assistant' && !m.thinking)
+  const latest = [...messages.value].reverse().find(m => m.role === 'assistant' && !m.thinking && !m.stopped && !m.error)
   openTrace(latest)
 }
 
@@ -296,18 +427,28 @@ const activeQuestion = computed(() => {
 
     <div class="chat-body">
       <div class="chat-sessions card-surface">
-        <div class="sessions-title">历史会话</div>
+        <div class="sessions-title">历史会话<el-button link type="primary" size="small" @click="loadFavorites()">我的收藏</el-button></div>
+        <el-input v-model="keyword" size="small" clearable placeholder="搜索标题或正文" @keyup.enter="searchSessions" @clear="searchSessions">
+          <template #append><el-button :icon="iconMap.Search" aria-label="搜索会话" @click="searchSessions" /></template>
+        </el-input>
         <div style="overflow-y: auto">
           <div v-for="s in sessions" :key="s.id" class="session-item" :class="{ active: s.active }" @click="selectSession(s)">
             <el-icon><component :is="iconMap.ChatDotRound" /></el-icon>
-            <div class="session-info"><div class="session-name">{{ s.title }}</div><div class="session-time">{{ s.time }}</div></div>
+            <div class="session-info"><div class="session-name" :title="s.title">{{ s.title }}</div><div class="session-time">{{ s.time }}</div></div>
+            <el-dropdown trigger="click">
+              <button class="session-more" aria-label="管理会话" @click.stop>···</button>
+              <template #dropdown><el-dropdown-menu>
+                <el-dropdown-item @click="renameSession(s)">重命名</el-dropdown-item>
+                <el-dropdown-item @click="removeSession(s)">删除会话</el-dropdown-item>
+              </el-dropdown-menu></template>
+            </el-dropdown>
           </div>
           <el-button v-if="sessions.length < sessionTotal || !sessionPage" text :loading="listing" @click="loadSessions">
             {{ sessionPage ? '加载更多' : '重新加载' }}
           </el-button>
         </div>
-        <div v-if="sessionPage && !sessions.length" class="sessions-empty">暂无历史会话，从右侧提问开始</div>
-        <div class="sessions-tip">当前演示支持多轮上下文与引用溯源</div>
+        <div v-if="sessionPage && !sessions.length" class="sessions-empty">{{ keyword ? '未找到匹配会话' : '暂无历史会话，从右侧提问开始' }}</div>
+        <div class="sessions-tip">会话保存在服务端，收藏可定位到原回答。</div>
       </div>
 
       <div class="chat-main card-surface">
@@ -321,38 +462,46 @@ const activeQuestion = computed(() => {
             </div>
           </div>
 
-          <div v-for="m in messages" :key="m.id" class="message-row" :class="m.role">
+          <div v-for="m in messages" :key="m.id" :id="`message-${m.id}`" class="message-row" :class="m.role">
             <div class="msg-avatar">{{ m.role === 'user' ? '我' : '知' }}</div>
             <div class="msg-content">
               <div class="msg-meta">{{ m.role === 'user' ? '我' : '知海助手' }} · {{ m.time }}</div>
               <div class="msg-bubble" :class="{ thinking: m.thinking, refused: m.refused }">
-                <template v-if="m.thinking"><span class="typing"><i></i><i></i><i></i></span> 正在检索知识库并生成答案…</template>
+                <template v-if="m.thinking && !m.content"><span class="typing"><i></i><i></i><i></i></span> 正在检索知识库并生成答案…</template>
                 <template v-else>
                   <el-alert v-if="m.error" class="msg-error" type="error" :closable="false" show-icon
                     title="本次回答失败" :description="m.error" />
-                  <div v-if="m.content" class="answer-text">{{ m.content }}</div>
-                  <div v-if="m.refused" class="refuse-badge"><el-icon><component :is="iconMap.WarningFilled" /></el-icon> 无依据拒答 · 未调用大模型硬编</div>
+                  <AnswerMarkdown v-if="m.role === 'assistant' && m.content && !m.thinking" :content="m.content" />
+                  <div v-else-if="m.content" class="answer-text">{{ m.content }}</div>
+                  <small v-if="m.stopped">已停止生成，本轮未完成</small>
+                  <div v-if="m.refused" class="refuse-badge"><el-icon><component :is="iconMap.WarningFilled" /></el-icon> 未生成正式回答</div>
                   <div v-if="m.citations?.length" class="citations">
                     <div class="citations-label">引用来源（{{ m.citations.length }}）</div>
-                    <div v-for="(c, i) in m.citations" :key="i" class="citation-chip" @click="openTrace(m)">
+                    <button v-for="(c, i) in m.citations" :key="i" type="button" class="citation-chip" @click="c.documentId ? preview?.open(c.documentId, c.doc, c.chunkId) : openTrace(m)">
                       <el-icon><component :is="iconMap.Document" /></el-icon>
                       <span>{{ c.doc }}</span>
                       <small>{{ c.loc }}</small>
-                    </div>
+                    </button>
                     <div v-for="(c, i) in m.citations" :key="`img-${i}`" class="citation-images">
-                      <img v-for="src in c.images || []" :key="src" :src="imgUrl(src)" :alt="`${c.doc} ${c.loc}`"
-                        class="citation-image" loading="lazy" />
+                      <button v-for="(src, j) in c.images" :key="j" type="button" class="citation-image-trigger"
+                        :aria-label="`放大查看 ${c.doc} ${c.loc} 图片 ${j + 1}`" title="点击放大" @click="previewImage(m, src)">
+                        <img :src="imgUrl(src)" :alt="`${c.doc} ${c.loc}`" class="citation-image" loading="lazy" />
+                      </button>
                     </div>
                   </div>
                 </template>
               </div>
-              <div v-if="m.role === 'assistant' && !m.thinking && !m.error" class="msg-actions">
+              <div v-if="m.role === 'assistant' && !m.thinking" class="msg-actions">
+                <el-button v-if="m.content" link size="small" @click="copyAnswer(m.content)">复制</el-button>
+                <el-button link size="small" :disabled="busy" @click="regenerate(m)">重新生成</el-button>
+                <template v-if="!m.error && !m.stopped">
                 <el-button link size="small" :type="m.feedback === '赞' ? 'success' : undefined" @click="feedback(m, '赞')">👍 有用</el-button>
                 <el-button link size="small" :type="m.feedback === '踩' ? 'danger' : undefined" @click="feedback(m, '踩')">👎 没用</el-button>
                 <el-button link size="small" :type="m.feedback === '纠错' ? 'success' : undefined" @click="feedback(m, '纠错')">纠错</el-button>
                 <el-button link size="small" @click="feedback(m, '转人工')">转人工</el-button>
-                <el-button link size="small" @click="feedback(m, '收藏')">收藏</el-button>
+                <el-button link size="small" :type="m.favorite ? 'primary' : undefined" :loading="m.saving" @click="toggleFavorite(m)">{{ m.favorite ? '取消收藏' : '收藏' }}</el-button>
                 <el-button link size="small" @click="openTrace(m)">查看命中轨迹</el-button>
+                </template>
               </div>
             </div>
           </div>
@@ -366,7 +515,8 @@ const activeQuestion = computed(() => {
           <div class="input-row">
             <el-input v-model="input" type="textarea" :rows="2" resize="none" placeholder="输入问题，Enter 发送，Shift + Enter 换行"
               @keydown.enter.exact.prevent="send()" />
-            <el-button type="primary" class="send-btn" :disabled="busy" @click="send()">
+            <el-button v-if="generating" type="danger" plain class="send-btn" @click="stop">停止生成</el-button>
+            <el-button v-else type="primary" class="send-btn" :disabled="busy" @click="send()">
               <el-icon><component :is="iconMap.Promotion" /></el-icon> 发送
             </el-button>
           </div>
@@ -374,6 +524,19 @@ const activeQuestion = computed(() => {
         </div>
       </div>
     </div>
+
+    <DocumentPreview ref="preview" />
+    <el-drawer v-model="favoritesVisible" title="我的收藏" size="min(440px,95vw)">
+      <div v-loading="favoritesBusy" style="min-height: 90px">
+        <button v-for="item in favorites" :key="item.id" class="favorite-item" @click="openFavorite(item)">
+          <strong>{{ item.title }}</strong><span>{{ item.excerpt }}</span>
+        </button>
+        <el-empty v-if="!favoritesBusy && !favorites.length" description="暂无收藏的回答" />
+        <el-pagination v-if="favoritesTotal > 20" :current-page="favoritesPage" :total="favoritesTotal" :page-size="20" layout="prev, pager, next" @current-change="loadFavorites" />
+      </div>
+    </el-drawer>
+    <el-image-viewer v-if="imagePreview" :url-list="imagePreview.urls" :initial-index="imagePreview.index"
+      teleported hide-on-click-modal :show-progress="imagePreview.urls.length > 1" @close="imagePreview = null" />
 
     <el-drawer v-model="drawer" title="本次命中轨迹与引用溯源" size="480px">
       <template v-if="activeMessage">
@@ -392,14 +555,14 @@ const activeQuestion = computed(() => {
           <el-empty v-else description="本次问答未记录执行轨迹" :image-size="60" />
         </div>
         <div class="drawer-block">
-          <div class="drawer-title">召回切片（Top-2）</div>
+          <div class="drawer-title">回答引用（{{ traceCitations.length }}）</div>
           <div v-for="(c, i) in traceCitations" :key="i" class="trace-card">
             <div class="trace-card-head"><b>{{ c.doc }}</b><el-tag size="small" type="success" effect="light">{{ c.score }}</el-tag></div>
             <div class="trace-loc">{{ c.loc }}</div>
             <div class="trace-quote">“{{ c.quote }}”</div>
-            <el-button link type="primary" size="small" @click="ElMessage.info('演示环境：将打开文档预览并定位到对应页码 / 章节')">打开原文预览</el-button>
+            <el-button v-if="c.documentId" link type="primary" size="small" @click="preview?.open(c.documentId, c.doc, c.chunkId)">打开原文预览</el-button>
           </div>
-          <el-empty v-if="!traceCitations.length" description="本次为无依据拒答，无召回切片" :image-size="60" />
+          <el-empty v-if="!traceCitations.length" description="暂无可查看的引用" :image-size="60" />
         </div>
       </template>
     </el-drawer>

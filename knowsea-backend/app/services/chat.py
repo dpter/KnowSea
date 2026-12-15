@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from time import monotonic
 from dataclasses import dataclass, field
 
 from sqlalchemy import case, func, select, update
@@ -21,20 +22,21 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import AccessScope
 from app.core.config import settings
-from app.core.errors import BadRequestError, ForbiddenError
+from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.core.injection import detect, sanitize
 from app.core.logging_utils import safe_str
 from app.core.utils import Timer, new_id
 from app.db.models import (
     ChatMessage,
     ChatSession,
+    DeletedSession,
     Chunk,
     Document,
     Feedback,
     MessageOrigin,
     User,
 )
-from app.lm.llm import LLMError, complete_with_info, llm_available
+from app.lm.llm import LLMError, complete_with_info, llm_available, stream
 from app.lm.registry import resolve
 from app.schemas.chat import (
     ChatRequest,
@@ -186,6 +188,7 @@ class Generation:
     model: str
     blocked: int = 0
     tokens: int = 0
+    breakdown: tuple[int | None, int | None] = (None, None)
     notes: list[str] = field(default_factory=list)
     context: str = ""
 
@@ -198,7 +201,20 @@ def plan_refusal(plan: QueryPlan) -> Generation | None:
     return None
 
 
+def _finish(iterator):
+    """非流式入口只消费最终返回值，复用同一条生成及持久化路径。"""
+    while True:
+        try:
+            next(iterator)
+        except StopIteration as done:
+            return done.value
+
+
 def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generation:
+    return _finish(_generate(question, chunks))
+
+
+def _generate(question: str, chunks: list[RetrievedChunk], streaming=False, check_access=None):
     """基于检索结果生成答案：接地性判断 → 注入拦截 → 组装证据 → 调用大模型。
 
     问答与评测共用这一条路径，保证评测衡量的就是线上真实行为。
@@ -227,16 +243,35 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
 
     model_name = resolve("chat").model
     tokens = 0
+    info = {}
     if llm_available("chat"):
         try:
-            answer, used_model, tokens = complete_with_info(
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": USER_TEMPLATE.format(
-                        context=context, question=question)},
-                ],
-                scene="chat",
-            )
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": USER_TEMPLATE.format(context=context, question=question)},
+            ]
+            if streaming:
+                parts = []
+                try:
+                    next_check = 0.0
+                    for piece in stream(messages, scene="chat", info=info):
+                        if check_access and monotonic() >= next_check:
+                            check_access(used)
+                            next_check = monotonic() + 1.0
+                        parts.append(piece)
+                        yield piece
+                except LLMError as exc:
+                    if parts:
+                        raise BadRequestError("生成中断，未保存本轮回答，请重试") from exc
+                    # 不支持流式的兼容服务使用原有非流式接口。
+                    answer, used_model, tokens = complete_with_info(messages, scene="chat", info=info)
+                else:
+                    answer = "".join(parts).strip()
+                    if not answer:
+                        raise BadRequestError("生成内容为空，请重试")
+                    used_model, tokens = info["model"], info["tokens"]
+            else:
+                answer, used_model, tokens = complete_with_info(messages, scene="chat", info=info)
             # 上报实际使用的模型：主用不可用时会降级，不能报成主用模型名
             if used_model.model != model_name:
                 notes.append(f"主用模型 {model_name} 不可用，已降级到 {used_model.model}")
@@ -253,10 +288,23 @@ def answer_from_chunks(question: str, chunks: list[RetrievedChunk]) -> Generatio
         notes.append("未配置大模型，降级回放原文")
 
     return Generation(answer=answer, refused=False, refuse_reason=None, used=used,
-                      model=model_name, blocked=blocked, tokens=tokens, notes=notes, context=context)
+                      model=model_name, blocked=blocked, tokens=tokens, notes=notes, context=context,
+                      breakdown=info.get("breakdown", (None, None)))
 
 
 def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -> ChatResponse:
+    return _finish(chat_steps(db, request, access, streaming=False))
+
+
+def _current_access(db, access, docs):
+    docs.update(access.extra.get('history_docs', set()))
+    fresh = acl.resolve(db, db.get(User, access.user_id, populate_existing=True))
+    if not docs.issubset(acl.visible_documents(db, fresh, docs)):
+        raise ForbiddenError('知识访问范围已变化，请重新提问')
+    return fresh
+
+
+def chat_steps(db: Session, request: ChatRequest, access: AccessScope | None, *, streaming=True):
     with Timer() as timer:
         history = _load_history(db, request.session_id, access=access)
         db.rollback()  # 只读阶段结束，查询理解不占用请求连接
@@ -268,6 +316,8 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
         if plan.filters:
             trace.append(TraceStep(stage="过滤条件", detail=str(plan.filters), cost_ms=0))
 
+        if streaming:
+            yield None  # 检查客户端是否已停止
         # 闲聊 / 越界问题不进检索，直接说明边界
         early = plan_refusal(plan)
         if early:
@@ -310,7 +360,19 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
                       detail=f"置信 {confidence:.3f}，阈值 {settings.min_confidence}", cost_ms=0),
         ])
 
-        generation = answer_from_chunks(request.question, chunks)
+        if streaming:
+            yield None
+            def check_access(used):
+                try:
+                    _current_access(db, access, {c.document_id for c in used})
+                finally:
+                    db.rollback()  # 等待模型输出时不持有请求连接
+
+            guard = check_access if access and 'tiers' in access.extra else None
+            generation = yield from _generate(request.question, chunks, streaming=True, check_access=guard)
+            yield None  # 提交前再检查一次断连
+        else:
+            generation = answer_from_chunks(request.question, chunks)
         if generation.blocked:
             trace.append(TraceStep(stage="注入拦截",
                                    detail=f"排除 {generation.blocked} 条可疑切片", cost_ms=0))
@@ -335,7 +397,7 @@ def chat(db: Session, request: ChatRequest, access: AccessScope | None = None) -
     return _persist(db, request, answer, refused=False, refuse_reason=None,
                     citations=citations, retrieved=used, trace=trace,
                     # token 用接口返回的真实 usage，不用 len(answer)*2 估算值冒充
-                    token=generation.tokens, confidence=confidence, timer=timer,
+                    token=generation.tokens, breakdown=generation.breakdown, confidence=confidence, timer=timer,
                     access=access, model=generation.model, hit_ids=hit_ids)
 
 
@@ -355,15 +417,13 @@ def _persist(
     access: AccessScope | None = None,
     model: str | None = None,
     hit_ids: set[str] | None = None,
+    breakdown: tuple[int | None, int | None] = (None, None),
 ) -> ChatResponse:
     """会话与消息落库；用户身份取自认证态，不接受客户端传入。"""
     latency_ms = timer.elapsed_ms
     docs = {c.document_id for c in retrieved}
     if access and 'tiers' in access.extra:
-        docs.update(access.extra.get('history_docs', set()))
-        fresh = acl.resolve(db,db.get(User,access.user_id,populate_existing=True))
-        if not docs.issubset(acl.visible_documents(db,fresh,docs)):
-            raise ForbiddenError('知识访问范围已变化，请重新提问')
+        fresh = _current_access(db, access, docs)
         if not docs.issubset(acl.visible_documents(db,fresh,docs,'read')):
             citations, retrieved, trace = [], [], []
             if model == 'fallback-echo':
@@ -371,6 +431,8 @@ def _persist(
                 answer = '生成模型暂不可用，请稍后重试。'
     session_id = request.session_id
     session = db.get(ChatSession, session_id) if session_id else None
+    if session_id and (not session or db.get(DeletedSession, session_id)):
+        raise NotFoundError('session', session_id)
     if session is None:
         session = ChatSession(
             id=new_id("sess"),
@@ -432,7 +494,8 @@ def create_feedback(db: Session, payload: FeedbackCreate) -> Feedback:
                 or message.role != "assistant"):
             raise BadRequestError("请选择当前会话中的助手回答", code="INVALID_FEEDBACK_MESSAGE")
         answer, citations = message.content, message.citations or []
-        message.feedback = payload.feedback_type
+        if payload.feedback_type != "handoff":
+            message.feedback = payload.feedback_type
         if message.turn_no is not None:
             kb_id = message.kb_id
             question = db.scalar(select(ChatMessage.content).where(
@@ -454,7 +517,7 @@ def create_feedback(db: Session, payload: FeedbackCreate) -> Feedback:
         correction=(payload.correction or "").strip() or None,
         feedback_type=payload.feedback_type,
         issue_type=payload.issue_type,
-        priority="高" if payload.feedback_type in ("miss", "dislike") else "中",
+        priority="高" if payload.feedback_type in ("miss", "dislike", "handoff") else "中",
         status="pending",
         kb_id=kb_id,
     )

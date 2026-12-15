@@ -17,8 +17,9 @@ function setupPage(t, name, api, props = {}, folder = 'views', allowed = () => t
       ElMessage: { info() {}, warning() {}, error: assert.fail, success() {} },
       ElMessageBox: { prompt: async () => ({ value: '  应为 500 元  ' }), confirm: async () => {} },
     },
-    '@/components/KnowledgeSelect.vue': {},
-    '@/api': api, '@/data/menu': {}, '@/api/client': {}, '@/api/urls': {},
+    '@/components/KnowledgeSelect.vue': {}, '@/components/AnswerMarkdown.vue': {}, '@/components/DocumentPreview.vue': {},
+    'vue-router': { useRoute: () => ({ query: {} }) },
+    '@/api': api, '@/data/menu': {}, '@/api/client': {}, '@/api/urls': { imgUrl: path => `preview:${path}` },
     '@/api/access': {}, '@/data/pages/shared': { col: () => ({}) },
     '@/stores/auth': { auth: { user: vue.ref(null), isAdmin: vue.ref(true), hasResource: allowed, can: allowed } },
     '@/composables/useEvaluationRuns': {
@@ -77,6 +78,24 @@ test('历史会话续问不改旧答案，双击只发一次，纠错关联后�
   await chat.feedback(chat.messages.value.at(-1), '纠错')
   assert.deepEqual(posted.map(m => [m.session_id, m.message_id, m.question, m.answer, m.correction]),
     [['A', 'a-C', '问题C', '回答C', '应为 500 元']])
+})
+
+test('图片预览从点击的图片开始，仅切换同一条回答的去重图片，换会话时关闭', async t => {
+  const chat = setupPage(t, 'ChatPage', { chatApi: {
+    messages: async () => [{ ...history('A')[1], citations: [{ images: ['a', 'b'] }, { images: ['a', 'c'] }] }],
+    completions: async () => ({ ...reply('B'), citations: [{ score: 1, images: ['d'] }] }),
+  } })
+  await chat.selectSession({ id: 'A' })
+  await chat.send('问题B')
+  chat.previewImage(chat.messages.value[0], 'c')
+  assert.deepEqual(chat.imagePreview.value, { urls: ['preview:a', 'preview:b', 'preview:c'], index: 2 })
+  chat.previewImage(chat.messages.value[2], 'd')
+  assert.deepEqual(chat.imagePreview.value, { urls: ['preview:d'], index: 0 })
+  await chat.selectSession({ id: 'B' })
+  assert.equal(chat.imagePreview.value, null)
+  chat.previewImage(chat.messages.value[0], 'b')
+  chat.newSession()
+  assert.equal(chat.imagePreview.value, null)
 })
 
 test('首轮请求未返回时禁止连发，切换会话后忽略迟到的回答和历史', async t => {
@@ -279,4 +298,89 @@ test('只有上传能力时不轮询任务或打开详情', async t => {
   assert.equal(page.queue.value[0].status, '已接收')
   assert.equal(page.pollTimers.size, 0)
   assert.equal(page.taskVisible.value, false)
+})
+
+test('流式接收跨字节的中文、分行事件和最终结果，异常结束不伪造成功', async () => {
+  const src = readFileSync(new URL('../src/api/index.ts', import.meta.url), 'utf8')
+  const { readChatStream } = runModule(src, { './client': {} })
+  const chunks = []
+  const bytes = new TextEncoder().encode('{"delta":"你"}\n{"delta":"好"}\n{"result":{"answer":"你好"}}\n')
+  const response = new Response(new ReadableStream({ start(controller) {
+    for (const byte of bytes) controller.enqueue(Uint8Array.of(byte))
+    controller.close()
+  } }))
+  assert.deepEqual(await readChatStream(response, part => chunks.push(part)), { answer: '你好' })
+  assert.deepEqual(chunks, ['你', '好'])
+  await assert.rejects(readChatStream(new Response('{"delta":"半截"}\n'), () => {}), /中断/)
+  await assert.rejects(readChatStream(new Response('{"error":"权限已变化"}\n'), () => {}), /权限已变化/)
+})
+
+test('停止生成后允许重试，重新生成保留原知识库、旧答案和输入草稿', async t => {
+  const sent = []
+  const chat = setupPage(t, 'ChatPage', { chatApi: {
+    messages: async () => history('A'),
+    completions(body, delta, signal) {
+      sent.push(body)
+      if (sent.length > 1) return Promise.resolve(reply('new'))
+      delta('部分回答')
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+    },
+  } })
+  await chat.selectSession({ id: 'A' })
+  chat.input.value = '下一条问题'
+  const pending = chat.regenerate(chat.messages.value[1])
+  assert.equal(chat.messages.value.at(-1).content, '部分回答')
+  assert.equal(chat.busy.value, true)
+  chat.stop()
+  await pending
+  assert.equal(chat.messages.value.at(-1).stopped, true)
+  assert.equal(chat.busy.value, false)
+  chat.kb.value = 'B'
+  await chat.regenerate(chat.messages.value.at(-1))
+  assert.deepEqual(sent[1].knowledge_base_ids, ['A'])
+  assert.equal(sent[1].question, '问题A')
+  assert.equal(chat.messages.value[1].content, '回答A')
+  assert.equal(chat.messages.value.at(-1).content, '回答new')
+  assert.equal(chat.input.value, '下一条问题')
+})
+
+test('收藏、取消收藏和转人工不覆盖点赞状态', async t => {
+  const actions = []
+  const chat = setupPage(t, 'ChatPage', { chatApi: {
+    messages: async () => [history('A')[0], { ...history('A')[1], favorite: true, feedback: 'like' }],
+    favorite: async (...args) => actions.push(args),
+    feedback: async body => actions.push(body.feedback_type),
+  } })
+  await chat.selectSession({ id: 'A' })
+  const msg = chat.messages.value[1]
+  await chat.toggleFavorite(msg)
+  await chat.feedback(msg, '转人工')
+  await chat.toggleFavorite(msg)
+  assert.equal(msg.favorite, true)
+  assert.equal(msg.feedback, '赞')
+  assert.deepEqual(actions, [['A', 'a-A', false], 'handoff', ['A', 'a-A', true]])
+})
+
+test('搜索只采用最后一次请求的结果，删除当前会话同步清空消息', async t => {
+  const slow = Promise.withResolvers()
+  let removed = false
+  const chat = setupPage(t, 'ChatPage', { chatApi: {
+    sessionPage: async (page, size, summary, term) => term === '旧' ? slow.promise : {
+      page, total: removed ? 0 : 1, items: removed ? [] : [{ id: 'A', title: term }],
+    },
+    messages: async () => history('A'),
+    remove: async () => { removed = true },
+  } })
+  chat.keyword.value = '旧'
+  const old = chat.searchSessions()
+  chat.keyword.value = '新'
+  await chat.searchSessions()
+  slow.resolve({ page: 1, total: 0, items: [] })
+  await old
+  assert.equal(chat.sessions.value[0].title, '新')
+  await chat.selectSession(chat.sessions.value[0])
+  await chat.removeSession(chat.sessions.value[0])
+  assert.equal(chat.currentSessionId.value, '')
+  assert.equal(chat.messages.value.length, 0)
+  assert.equal(chat.sessions.value.length, 0)
 })

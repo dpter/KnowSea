@@ -14,7 +14,7 @@ const TITLES: Record<string, [string, string]> = {
 }
 
 const ISSUE_TYPES = ['缺资料', '资料过期', '切片质量差', '检索没召回', '模型答错', '问题歧义', '确实无法回答']
-const TYPE_LABEL: Record<string, string> = { like: '赞', dislike: '踩', correct: '纠错', miss: '未命中' }
+const TYPE_LABEL: Record<string, string> = { like: '赞', dislike: '踩', correct: '纠错', miss: '未命中', handoff: '转人工' }
 const TYPE_TONE: Record<string, any> = { like: 'success', dislike: 'danger', correct: 'warning', miss: 'danger' }
 const STATUS: Record<string, string> = { pending: '待复核', processing: '处理中', backflowed: '已回流', ignored: '已忽略' }
 const STATUS_TONE: Record<string, any> = { pending: 'warning', processing: 'primary', backflowed: 'success', ignored: 'info' }

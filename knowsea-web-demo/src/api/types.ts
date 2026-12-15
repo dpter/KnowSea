@@ -324,6 +324,8 @@ export interface TraceStep {
   cost_ms: number
 }
 
+export interface FavoriteItem { id: string; session_id: string; title: string; excerpt: string }
+
 export interface ChatResult {
   user_message_id: string
   assistant_message_id: string

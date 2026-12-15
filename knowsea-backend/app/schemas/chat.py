@@ -50,10 +50,14 @@ class ChatResponse(BaseModel):
 class FeedbackCreate(BaseModel):
     question: str
     answer: Optional[str] = None
-    feedback_type: Literal["like", "dislike", "correct", "miss"]
+    feedback_type: Literal["like", "dislike", "correct", "miss", "handoff"]
     session_id: Optional[str] = None
     message_id: Optional[str] = None
     correction: Optional[str] = Field(default=None, max_length=4000)
     kb_id: Optional[str] = None
     issue_type: Optional[str] = None
     source: str = "chat"
+
+
+class SessionRename(BaseModel):
+    title: str = Field(min_length=1, max_length=120)

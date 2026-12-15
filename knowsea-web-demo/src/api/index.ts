@@ -2,7 +2,7 @@
 
 import { del, get, patch, post, postForm, put, request, requestResponse } from './client'
 import type {
-  SessionSummary, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
+  SessionSummary, FavoriteItem, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
   IngestJob, InstanceTestResult, KnowledgeBase, KnowledgeBaseInput, KnowledgeBaseListItem, ModelChange, ModelInstance, ModelProvider, ModelRoute,
   Page, RecentUpload, RetrievalConfigItem, RetrievalDepth, SearchResult, UploadCapabilities,
@@ -92,6 +92,29 @@ export const retrievalApi = {
     post<SearchResult>('/retrieval/config/preview', body),
 }
 
+export async function readChatStream(response: Response, onDelta: (part: string) => void): Promise<ChatResult> {
+  if (!response.body) throw new Error('当前浏览器不支持流式回答')
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let pending = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      const lines = (pending + (value ?? '')).split('\n')
+      pending = done ? '' : lines.pop()!
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const event = JSON.parse(line)
+        if (event.error) throw new Error(event.error)
+        if (event.result) return event.result
+        if (event.delta) onDelta(event.delta)
+      }
+      if (done) throw new Error('回答传输中断，请刷新会话确认后重试')
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+}
+
 export const chatApi = {
   completions: (body: {
     question: string
@@ -99,17 +122,26 @@ export const chatApi = {
     session_id?: string
     top_k?: number
     mode?: 'vector' | 'bm25' | 'hybrid'
-  }) => post<ChatResult>('/chat/completions', body),
+  }, onDelta?: (part: string) => void, signal?: AbortSignal) => onDelta
+    ? requestResponse('/chat/completions/stream', { method: 'POST', body: JSON.stringify(body), signal })
+      .then(response => readChatStream(response, onDelta))
+    : post<ChatResult>('/chat/completions', body),
 
-  sessionPage: (page: number, size: number, summary = false) =>
-    get<Page<SessionSummary>>('/chat/sessions/page', { page, size, summary: summary ? 'true' : undefined }),
+  rename: (id: string, title: string) => patch<{title: string}>(`/chat/sessions/${id}`, { title }),
+  remove: (id: string) => del(`/chat/sessions/${id}`),
+  favorite: (session: string, id: string, enabled: boolean) =>
+    put(`/chat/sessions/${session}/favorites/${id}?enabled=${enabled}`, {}),
+  favorites: (page: number) => get<Page<FavoriteItem>>('/chat/favorites', { page, size: 20 }),
+
+  sessionPage: (page: number, size: number, summary = false, keyword?: string) =>
+    get<Page<SessionSummary>>('/chat/sessions/page', { page, size, keyword, summary: summary ? 'true' : undefined }),
 
   messages: (sessionId: string) => get<any[]>(`/chat/sessions/${sessionId}/messages`),
 
   feedback: (body: {
     question: string
     answer?: string
-    feedback_type: 'like' | 'dislike' | 'correct' | 'miss'
+    feedback_type: 'like' | 'dislike' | 'correct' | 'miss' | 'handoff'
     session_id?: string
     message_id?: string
     correction?: string

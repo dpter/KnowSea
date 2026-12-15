@@ -194,6 +194,20 @@ class ChatSession(TimestampMixin, Base):
     messages: Mapped[list["ChatMessage"]] = relationship(back_populates="session")
 
 
+class DeletedSession(TimestampMixin, Base):
+    """隐藏已删除会话，保留复核和统计依赖的原始消息。"""
+    __tablename__ = "deleted_sessions"
+    __table_args__ = TABLE_OPTIONS
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id"), primary_key=True)
+
+
+class Favorite(TimestampMixin, Base):
+    __tablename__ = "chat_favorites"
+    __table_args__ = TABLE_OPTIONS
+    username: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str] = mapped_column(ForeignKey("chat_messages.id"), primary_key=True)
+
+
 class ChatMessage(TimestampMixin, Base):
     """消息：用户提问与助手回答，含溯源引用与性能记录。"""
 
@@ -209,7 +223,7 @@ class ChatMessage(TimestampMixin, Base):
     role: Mapped[str] = mapped_column(String(16), comment="角色：user用户/assistant助手")
     content: Mapped[str] = mapped_column(Text, comment="消息正文")
     citations: Mapped[list] = mapped_column(JSON, default=list, comment="溯源引用数组：文档名/页码/切片/分数")
-    model: Mapped[Optional[str]] = mapped_column(String(64), comment="调用的大模型名称")
+    model: Mapped[Optional[str]] = mapped_column(String(128), comment="调用的大模型名称")
     token: Mapped[int] = mapped_column(Integer, default=0, comment="消耗token数")
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, comment="响应时延（毫秒）")
     confidence: Mapped[float] = mapped_column(Float, default=0.0, comment="接地置信度，低于阈值触发拒答")

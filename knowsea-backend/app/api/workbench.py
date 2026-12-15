@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import permission
@@ -44,7 +44,7 @@ def overview(
 
     likes, dislikes = db.execute(select(
         func.count(case((Feedback.feedback_type == "like", 1))),
-        func.count(case((Feedback.feedback_type == "dislike", 1))),
+        func.count(case(((Feedback.feedback_type == "dislike") & or_(Feedback.issue_type.is_(None), Feedback.issue_type != "转人工"), 1))),
     )).one()
     # 没有反馈就如实回 null，不能填一个 94.1 冒充真实满意度
     satisfaction = round(likes / (likes + dislikes) * 100, 1) if likes + dislikes else None

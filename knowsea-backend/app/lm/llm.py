@@ -18,11 +18,13 @@ import json
 import logging
 import re
 import threading
+from contextlib import ExitStack
 from typing import Any, Iterable
 
 import httpx
 
 from app.core.config import settings
+from app.services.billing import parse_usage
 from app.core.logging_utils import safe_str
 from app.lm.registry import ResolvedModel, resolve_chain
 
@@ -61,7 +63,7 @@ def _payload(candidate: ResolvedModel, messages: list[dict[str, str]],
         "messages": messages,
         "max_tokens": max_tokens or candidate.max_tokens,
         "temperature": candidate.temperature if temperature is None else temperature,
-        **({"stream": True} if stream else {}),
+        **({"stream": True, "stream_options": {"include_usage": True}} if stream else {}),
         **(candidate.extra_params or {}),
     }
 
@@ -103,6 +105,7 @@ def complete_with_info(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout: int | None = None,
+    info: dict | None = None,
 ) -> tuple[str, ResolvedModel, int]:
     """非流式补全，返回 (正文, 实际使用的模型配置, 真实 token 数)。
 
@@ -126,11 +129,9 @@ def complete_with_info(
                 raise LLMError("大模型返回了空内容")
             if index > 0:
                 logger.warning("场景 %s 已降级到模型 %s", scene, candidate.model)
-            usage = body.get("usage") or {}
-            try:
-                tokens = int(usage.get("total_tokens") or 0)
-            except (TypeError, ValueError):
-                tokens = 0
+            tokens, inp, out = parse_usage(body.get("usage"))
+            if info is not None:
+                info["breakdown"] = (inp, out)
             return content.strip(), candidate, tokens
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, LLMError) as exc:
             last_error = exc
@@ -161,6 +162,7 @@ def stream(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout: int | None = None,
+    info: dict | None = None,
 ) -> Iterable[str]:
     """流式补全，逐段产出文本增量；调用方负责消费。
 
@@ -174,28 +176,48 @@ def stream(
     for candidate in candidates:
         emitted = False
         try:
-            with _shared_client().stream(
-                "POST", _endpoint(candidate.base_url), headers=_headers(candidate),
-                json=_payload(candidate, messages, temperature, max_tokens, True),
-                timeout=timeout or candidate.timeout,
-            ) as response:
+            payload = _payload(candidate, messages, temperature, max_tokens, True)
+            with ExitStack() as stack:
+                def request():
+                    return stack.enter_context(_shared_client().stream(
+                        "POST", _endpoint(candidate.base_url), headers=_headers(candidate),
+                        json=payload.copy(), timeout=timeout or candidate.timeout))
+
+                response = request()
+                # 部分兼容服务拒绝 stream_options；仅在 HTTP 明确拒绝、尚未出字时重试。
+                if not response.is_success and response.status_code in (400, 422) and "stream_options" in payload:
+                    stack.close()
+                    payload.pop("stream_options")
+                    response = request()
                 if not response.is_success:
                     raise LLMError(f"大模型返回 HTTP {response.status_code}")
+                if info is not None:
+                    info.pop("breakdown", None)
+                    info.update(model=candidate, tokens=0)
                 for line in response.iter_lines():
                     if not line or not line.startswith("data:"):
                         continue
                     chunk = line[5:].strip()
                     if chunk == "[DONE]":
+                        if not emitted:
+                            raise LLMError("大模型返回了空内容")
                         return
                     try:
-                        delta = json.loads(chunk)["choices"][0].get("delta", {})
+                        packet = json.loads(chunk)
+                        if info is not None and isinstance(packet, dict) and packet.get("usage"):
+                            info["tokens"], inp, out = parse_usage(packet["usage"])
+                            if inp is not None:
+                                info["breakdown"] = (inp, out)
+                            else:
+                                info.pop("breakdown", None)
+                        delta = packet["choices"][0].get("delta", {})
                     except (ValueError, KeyError, IndexError, TypeError):
                         continue
                     piece = delta.get("content")
-                    if piece:
+                    if isinstance(piece, str) and piece:
                         emitted = True
                         yield piece
-            return
+            raise LLMError("模型流未正常结束")
         except (httpx.HTTPError, LLMError) as exc:
             last_error = exc
             if emitted:

@@ -53,6 +53,12 @@ def upgrade_ingest_schema(engine: Engine) -> None:
                     # 名称和类型仅使用上述常量，不接受外部输入。
                     ddl_type = DateTime().compile(dialect=connection.dialect) if column_type == "DATETIME" else column_type
                     connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
+        if 'chat_messages' in tables and engine.dialect.name in ('mysql', 'mariadb', 'postgresql'):
+            columns = {c['name']: c['type'] for c in schema.get_columns('chat_messages')}
+            if 0 < (getattr(columns.get('model'), 'length', 0) or 0) < 128:
+                widen = ('ALTER COLUMN model TYPE VARCHAR(128)' if engine.dialect.name == 'postgresql'
+                         else 'MODIFY COLUMN model VARCHAR(128) NULL')
+                connection.exec_driver_sql('ALTER TABLE chat_messages ' + widen)
         schema = inspect(connection)
         unique_keys = schema.get_unique_constraints("documents") + schema.get_indexes("documents")
         if not any(
