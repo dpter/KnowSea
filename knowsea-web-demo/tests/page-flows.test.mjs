@@ -206,6 +206,41 @@ test('检索、生成评测分别提交并筛选各自的运行结果', async t 
   }
 })
 
+test('评测明细用运行快照，区分零分、缺测、不适用与历史未记录', async t => {
+  const run = {
+    id: 'run-1', case_count: 3, config_snapshot: { set_version: 'V2', evaluation_mode: 'end_to_end' },
+    metric_stats: {
+      groundedness: { count: 1, coverage: 0.3333, eligible: 3, missing: 2 },
+      recall_at_5: { count: 0, coverage: 0, eligible: 0, missing: 0 },
+      hit_rate: { count: 1, coverage: 0.3333 },
+    },
+    metrics: { faithfulness: 0 }, details: [],
+  }
+  const page = setupPage(t, 'EvaluationCenterPage', { evaluationApi: {
+    getRun: async id => { assert.equal(id, run.id); return run },
+  } }, { mode: 'reports' })
+  await page.openDetail(run)
+  assert.equal(page.detailVisible.value, true)
+  assert.equal(page.detail.value.config_snapshot.set_version, 'V2')
+  assert.equal(page.pct(page.detail.value.metrics.faithfulness), '0.0%')
+  assert.equal(page.sample(run, 'faithfulness'), '应测 3 · 有效 1 · 缺测 2')
+  assert.equal(page.sample(run, 'recall_at_5'), '不适用')
+  assert.equal(page.sample(run, 'hit_rate'), '有效 1/3 · 缺测未记录')
+  assert.equal(page.sourceGap({}), '未记录')
+  assert.equal(page.sourceGap({ missed_docs: null, should_refuse: true }), '不适用')
+  assert.equal(page.sourceGap({ missed_docs: null, should_refuse: false }), '未标注来源')
+  assert.equal(page.sourceGap({ missed_docs: [] }), '无遗漏')
+  const row = { expected_docs: ['办法', '细则'], missed_docs: ['细则'], rank: 1 }
+  assert.equal(page.sourceGap(row), '细则')
+  assert.equal(page.retrievalResult(row).text, '部分命中')
+  assert.equal(page.retrievalResult({ ...row, missed_docs: undefined }).text, '首命中第 1')
+  assert.equal(page.actionDiff({ should_refuse: true, refused: true }), '期望拒答 / 实际拒答（旧口径）')
+  assert.equal(page.actionDiff({ should_refuse: true, actual_action: 'clarify' }), '期望拒答 / 实际澄清')
+  assert.equal(page.actionDiff({ should_refuse: false, actual_action: 'excerpt' }), '期望作答 / 实际原文回放')
+  assert.equal(page.judgeNote({ judge_status: 'partial', scores: { reason: '缺少金额' } }), '部分缺分 · 缺少金额')
+  assert.equal(page.judgeNote({ judge_status: 'unavailable' }), '裁判不可用')
+})
+
 test('知识库选择器分页保留已选项，重复请求合并，旧搜索不覆盖新结果', async t => {
   const pending = Promise.withResolvers()
   const calls = []

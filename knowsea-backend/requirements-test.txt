@@ -1,0 +1,4 @@
+# Additional test dependencies; install after requirements.txt.
+PyYAML>=6.0,<7
+jsonschema>=4.22,<5
+openapi-spec-validator>=0.7.2,<0.9

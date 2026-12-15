@@ -55,6 +55,8 @@ class OperationsTests(TestCase):
 
         self.enterContext(patch.dict(app.dependency_overrides, {current_scope: lambda: self.scope, get_db: database}))
         self.enterContext(patch.object(monitoring, 'probes', return_value={}))
+        # 规则更新路由单独导入了 probes，不能让开发机负载产生额外告警。
+        self.enterContext(patch('app.api.monitoring.probes', return_value={}))
         self.enterContext(patch.multiple(settings, alert_webhook_url='', retrieval_models_root='', milvus_metric_type='COSINE', monitor_model_url='', auth_enabled=True, vector_store='keyword', rerank_enabled=True,
                                          connector_allowed_roots=str(self.root), embedding_dim=2, milvus_hybrid=True))
         self.enterContext(patch.object(sync_scheduler, 'SessionLocal', self.sessions))

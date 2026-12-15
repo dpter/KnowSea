@@ -448,6 +448,82 @@ class DirectoryIntegration(TestCase):
         self.call("POST", "/access/users", dict(**body, id=uid, groups=[group]), "b", 403)
         self.call("POST", "/access/users", dict(**body, id=uid, groups=[]), "b", 403)
 
+    def test_travel_question_distinguishes_clarification_from_missing_evidence(self):
+        """同为 refused，缺条件应追问，无依据不能给出金额或引用。"""
+        vague = "差旅标准怎么样？"
+        ask = "请说明出差城市和出差事由。"
+        with (
+            patch.object(settings, "query_understanding_enabled", True),
+            patch("app.services.query_understanding.llm_available", return_value=True),
+            patch("app.services.query_understanding.complete_json", return_value={"clarify": ask}),
+            patch("app.services.chat.retriever.search") as search,
+        ):
+            result = self.call("POST", "/chat/completions", {"question": vague}, "b")
+            search.assert_not_called()
+        self.assertTrue(result["refused"])
+        self.assertEqual(result["refuse_reason"], "问题需要澄清")
+        self.assertIn(ask, result["answer"])
+        self.assertEqual(result["citations"], [])
+
+        with patch.object(settings, "query_understanding_enabled", False):
+            result = self.call("POST", "/chat/completions", {
+                "question": "乙市培训住宿上限是多少？", "knowledge_base_ids": ["kb"],
+            }, "b")
+        self.assertTrue(result["refused"])
+        self.assertEqual(result["refuse_reason"], "未检索到资料")
+        self.assertNotRegex(result["answer"], r"[0-9]+元")
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(result["retrieved"], [])
+
+    def test_travel_policy_search_follows_publication_and_withdrawal(self):
+        """K01 开发基线：同名制度换版后，员工检索只返回当前标准，撤回不复活旧版。"""
+        self.grant("user:a", "owner")
+        self.enterContext(
+            patch.multiple(
+                settings,
+                upload_dir=self.uploads,
+                parser_backend="stub",
+                allowed_upload_exts=".txt",
+                minio_endpoint="",
+                ingest_image_enrichment=False,
+                context_enrichment_enabled=False,
+                langfuse_enabled=False,
+                retrieval_min_quality=0,
+            )
+        )
+        self.enterContext(patch("app.services.ingest.SessionLocal", self.sessions))
+        headers = {"Authorization": "Bearer " + self.tokens["a"]}
+        query = {"query": "甲市培训住宿上限", "knowledge_base_ids": ["kb"], "top_k": 5}
+
+        def employee_results():
+            result = self.call("POST", "/retrieval/search", query, who="b")
+            return [(row["document_id"], row["content"]) for row in result["chunks"]]
+
+        v1 = "甲市培训住宿上限为每晚450元。"
+        v2 = "甲市培训住宿上限为每晚500元。"
+        first = self.client.post(
+            "/api/v1/knowledge-bases/kb/documents/upload",
+            headers=headers,
+            files={"files": ("travel.txt", v1.encode())},
+        )
+        self.assertEqual(first.status_code, 202, first.text)
+        original = first.json()["items"][0]["document_id"]
+        self.assertEqual(employee_results(), [(original, v1)])
+
+        replacement = self.client.post(
+            f"/api/v1/documents/{original}/versions",
+            headers=headers,
+            files={"file": ("travel.txt", v2.encode())},
+            data={"version": "V2"},
+        )
+        self.assertEqual(replacement.status_code, 202, replacement.text)
+        current = replacement.json()["document_id"]
+        self.assertNotEqual(current, original)
+        self.assertEqual(employee_results(), [(current, v2)])
+
+        self.call("PATCH", f"/documents/{current}", {"status": "inactive"})
+        self.assertEqual(employee_results(), [])
+
     def test_upload_to_private_kb_publishes_for_authorized_readers(self):
         self.grant("user:a", "owner")
         with (

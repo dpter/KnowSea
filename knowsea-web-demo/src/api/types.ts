@@ -371,7 +371,7 @@ export interface RetrievalConfigItem extends RetrievalDepth {
 export type EvaluationRunStatus = 'queued' | 'running' | 'completed' | 'failed'
 
 export interface EvalRunItem {
-  metric_stats?: Record<string, { count: number; coverage: number }>
+  metric_stats?: Record<string, { count: number; coverage: number; eligible?: number; missing?: number }>
   id: string
   set_id: string
   config_snapshot: Record<string, any>
@@ -408,6 +408,9 @@ export interface EvalSetDetail extends EvaluationSetItem {
 }
 
 export interface EvalCaseDetail {
+  missed_docs?: string[] | null
+  actual_action?: 'answer' | 'refuse' | 'clarify' | 'excerpt' | null
+  judge_status?: 'unavailable' | 'failed' | 'partial' | 'complete' | null
   case_id: string
   question: string
   expected_docs: string[]

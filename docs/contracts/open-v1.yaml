@@ -1,0 +1,202 @@
+openapi: 3.1.0
+info:
+  title: KnowSea 受权知识检索（草案，未部署）
+  version: 0.1.0-draft
+  description: |
+    K02.1 供接入评审及离线测试，不是已上线服务。示例均为虚构数据。
+    只读、单域、当前有效发布版。员工与应用均须通过服务端验证，不信任正文中的身份。
+    K02.2 待确认：域编码、身份委托协议、返回字段与长度、配额、重试及保留期。
+paths:
+  /open/v1/search:
+    post:
+      operationId: searchKnowledge
+      summary: 在当前可阅读的知识中检索片段
+      description: |
+        应用授权、员工阅读权、请求域和有效发布范围取交集，拒绝优先，返回前重新核验。
+        没有检索范围时拒绝，绝不能把空范围当作全部库。有权但没有匹配内容时返回空数组。
+        不返回未授权候选、内部标识、存储地址、调试信息或模型参数。错误不回显输入或异常。
+      security:
+        - delegatedIdentity: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchRequest'
+            examples:
+              hit:
+                summary: 员工可读差旅制度，V2 已发布
+                value: {domain: travel, query: 甲市培训住宿上限}
+              miss:
+                summary: 同一名有阅读权的员工，域内无此条款
+                value: {domain: travel, query: 乙市行李寄存费}
+      responses:
+        '200':
+          description: 已授权。按相关性排序，未命中为 results 空数组。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResult'
+              examples:
+                hit:
+                  value:
+                    request_id: req-14c6da839a
+                    results:
+                      - ref: ev_L1c8bF2jRPt7kY3z
+                        title: 培训差旅办法
+                        version: V2
+                        page: 3
+                        section: 第4条
+                        snippet: 甲市培训住宿上限为每晚500元。
+                miss:
+                  value: {request_id: req-b4cf19028d, results: []}
+        '401':
+          description: 缺少可验证的应用或员工身份，或身份已失效。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchError'
+                properties:
+                  error:
+                    const: {code: UNAUTHORIZED, message: 身份验证失败}
+              examples:
+                unauthenticated:
+                  value:
+                    request_id: req-1720e71358
+                    error: {code: UNAUTHORIZED, message: 身份验证失败}
+        '403':
+          description: 已识别主体但不允许检索。域不存在与未获授权不可区分。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchError'
+                properties:
+                  error:
+                    const: {code: FORBIDDEN, message: 无检索权限}
+              examples:
+                answer_only:
+                  summary: 员工仅有问答权
+                  value:
+                    request_id: req-21ca0459be
+                    error: {code: FORBIDDEN, message: 无检索权限}
+                domain_denied:
+                  summary: 应用未获差旅域授权
+                  value:
+                    request_id: req-327db5f6c3
+                    error: {code: FORBIDDEN, message: 无检索权限}
+                app_disabled:
+                  summary: 应用已停用
+                  value:
+                    request_id: req-4866a42cfb
+                    error: {code: FORBIDDEN, message: 无检索权限}
+        '422':
+          description: 请求体不符合定义，例如 query 全为空白或携带未声明字段。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchError'
+                properties:
+                  error:
+                    const: {code: VALIDATION_ERROR, message: 请求参数不符合要求}
+              examples:
+                invalid_request:
+                  value:
+                    request_id: req-54ddca8b62
+                    error: {code: VALIDATION_ERROR, message: 请求参数不符合要求}
+        '429':
+          description: 超过允许的请求额度。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchError'
+                properties:
+                  error:
+                    const: {code: QUOTA_EXCEEDED, message: 请求超出额度}
+              examples:
+                quota_exceeded:
+                  value:
+                    request_id: req-6b20a8d53e
+                    error: {code: QUOTA_EXCEEDED, message: 请求超出额度}
+        '503':
+          description: 服务暂不可用或无法确认最新权限及发布状态。不可伪装为无命中。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchError'
+                properties:
+                  error:
+                    const: {code: SERVICE_UNAVAILABLE, message: 服务暂不可用}
+              examples:
+                unavailable:
+                  value:
+                    request_id: req-7ac34e250b
+                    error: {code: SERVICE_UNAVAILABLE, message: 服务暂不可用}
+components:
+  securitySchemes:
+    delegatedIdentity:
+      type: http
+      scheme: bearer
+      description: 仅占位，须能验证应用及其受托员工。实际协议待 K02.2 联调，不等同于工作台登录令牌。
+  schemas:
+    SearchRequest:
+      type: object
+      additionalProperties: false
+      required: [domain, query]
+      properties:
+        domain:
+          type: string
+          description: 业务域编码，以小写字母开头，仅含小写字母、数字和下划线。无默认域。
+          minLength: 1
+          maxLength: 32
+          pattern: '^[a-z]'
+          not: {pattern: '[^a-z0-9_]'}
+        query:
+          type: string
+          description: 非空检索词，按 Unicode 码点计长。
+          minLength: 1
+          maxLength: 512
+          pattern: '\S'
+    RequestId:
+      type: string
+      description: 服务端生成的请求号，可用于复核本次调用。
+      pattern: '^req-[A-Za-z0-9_-]{8,64}$'
+    SearchResult:
+      type: object
+      additionalProperties: false
+      required: [request_id, results]
+      properties:
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        results:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/ReadableSnippet'
+    ReadableSnippet:
+      type: object
+      additionalProperties: false
+      required: [ref, title, version, snippet]
+      properties:
+        ref:
+          type: string
+          pattern: '^ev_[A-Za-z0-9_-]{16,64}$'
+          description: 本次返回的不透明引用，不是内部主键或访问凭证。暂不支持历史快照或凭此回看。
+        title: {type: string, pattern: '\S', description: 允许展示的文档标题}
+        version: {type: string, pattern: '\S', description: 当前发布版本}
+        page: {type: integer, minimum: 1, description: 原文页码，从 1 开始；无法定位时省略}
+        section: {type: string, pattern: '\S', description: 原文章节；无法定位时省略}
+        snippet: {type: string, pattern: '\S', description: 有权阅读的正文片段，不含检索辅助说明}
+    SearchError:
+      type: object
+      additionalProperties: false
+      required: [request_id, error]
+      properties:
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}

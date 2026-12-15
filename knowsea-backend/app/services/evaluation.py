@@ -30,7 +30,7 @@ from app.lm.llm import LLMError, complete_json, llm_available
 from app.schemas.retrieval import SearchRequest, SearchResponse
 from app.services import retrieval_config
 from app.services.access import case_sources, eval_allowed, resolve
-from app.services.chat import answer_from_chunks, plan_refusal
+from app.services.chat import Generation, answer_from_chunks, plan_refusal
 from app.services.query_understanding import QueryPlan, understand
 from app.services.retrieval import retriever
 
@@ -90,6 +90,14 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 4) if values else None
 
 
+def _actual_action(plan: QueryPlan, generation: Generation | None) -> str | None:
+    if generation is None:
+        return None
+    if generation.refused:
+        return "clarify" if plan.searchable and plan.clarify else "refuse"
+    return "excerpt" if generation.model == "fallback-echo" else "answer"
+
+
 def evaluate_cases(
     cases: list[EvaluationCase],
     kb_ids: list[str],
@@ -109,6 +117,7 @@ def evaluate_cases(
     # 旧任务可能只存了档位；新任务已在入队时冻结全部参数，不回读当前配置。
     effective = retrieval_config.merge_config(config_snapshot.get("depth"), config_snapshot)
 
+    retrieval_eligible = 0
     recall_hits: list[float] = []
     reciprocal_ranks: list[float] = []
     hit_flags: list[float] = []
@@ -150,6 +159,11 @@ def evaluate_cases(
                 if (chunk.chunk_id == target or chunk.document_id == target
                         or chunk.document_title == target):
                     matched_docs.setdefault(target, index)
+        # 普通题缺少来源标注算缺测。无来源的应拒答题不适用检索指标；
+        # 显式标注了来源的边界题仍按原口径计分。
+        expect_refuse = bool(case.should_refuse)
+        if expected or not expect_refuse:
+            retrieval_eligible += 1
         if expected:
             ranks = list(matched_docs.values())
             hit_flags.append(1.0 if matched_docs else 0.0)
@@ -158,15 +172,18 @@ def evaluate_cases(
         if with_answer and not generation:
             generation = answer_from_chunks(case.question, chunks)
         scores = None
+        judge_status = "unavailable" if with_answer else None
         if judge_ready and generation:
             scores = _judge(case.question, generation.answer, generation.context, case.expected_answer or "")
-        if scores:
-            for key in judge_scores:
-                if scores.get(key) is not None:
+            judge_status = "failed"
+            if scores:
+                scored = [key for key in judge_scores if scores.get(key) is not None]
+                for key in scored:
                     judge_scores[key].append(float(scores[key]))
+                if scored:
+                    judge_status = "complete" if len(scored) == len(judge_scores) else "partial"
 
-        # 边界题：应当拒答；普通题：不应拒答
-        expect_refuse = bool(case.should_refuse)
+        # 保留原二元拒答指标；澄清、原文回放等实际动作在明细中单列。
         if generation:
             refusal_flags.append(float(generation.refused == expect_refuse))
 
@@ -174,6 +191,7 @@ def evaluate_cases(
             "case_id": case.id,
             "question": case.question,
             "expected_docs": sorted(expected),
+            "missed_docs": sorted(expected.difference(matched_docs)) if expected else None,
             "document_ids": sorted({c.document_id for c in chunks}.union(source_ids)),
             "retrieved": [c.chunk_id for c in chunks],
             # 逐条明细用：实际召回的前几条和正确来源的最好排名，便于区分"没召回"与"排序靠后"
@@ -188,6 +206,8 @@ def evaluate_cases(
             "answer": generation.answer[:500] if generation else None,
             "refused": generation.refused if generation else None,
             "should_refuse": expect_refuse,
+            "actual_action": _actual_action(plan, generation),
+            "judge_status": judge_status,
             "scores": scores,
         })
         on_progress(index_done)
@@ -197,8 +217,17 @@ def evaluate_cases(
         "recall_at_5": recall_hits, "mrr": reciprocal_ranks, "hit_rate": hit_flags,
         "refusal_accuracy": refusal_flags, "groundedness": judge_scores.pop("faithfulness"), **judge_scores,
     }
-    stats = {key: {"count": len(values), "coverage": round(len(values) / len(cases), 4) if cases else 0}
-             for key, values in samples.items()}
+    stats = {}
+    for key, values in samples.items():
+        # coverage 仍以全题数为分母，避免改变历史趋势。eligible 只统计本指标应测题数。
+        if key in ("recall_at_5", "mrr", "hit_rate"):
+            eligible = retrieval_eligible
+        else:
+            eligible = len(cases) if with_answer else 0
+        stats[key] = {
+            "count": len(values), "coverage": round(len(values) / len(cases), 4) if cases else 0,
+            "eligible": eligible, "missing": eligible - len(values),
+        }
     return dict(
         config_snapshot={**config_snapshot, "evaluation_mode": mode, "effective": effective,
                          "judge_available": judge_ready, "metric_stats": stats},

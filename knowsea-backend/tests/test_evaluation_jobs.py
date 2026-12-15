@@ -209,6 +209,11 @@ class EvaluationJobTests(TestCase):
         self.assertEqual(run["status"], "completed")
         self.assertEqual(run["recall_at_5"], 0.0)
         self.assertEqual(run["refusal_accuracy"], 1.0)
+        self.assertIsNone(run["groundedness"])
+        self.assertEqual(run["metric_stats"]["groundedness"]["missing"], 2)
+        rows = self.client.get(f"{PREFIX}/runs/{run_id}").json()["details"]
+        self.assertEqual([r["judge_status"] for r in rows], ["unavailable", "unavailable"])
+        self.assertEqual([r["actual_action"] for r in rows], ["answer", "refuse"])
 
     def test_old_database_preserves_history_and_adds_missing_columns(self):
         with self.engine.begin() as db:
@@ -234,6 +239,61 @@ class EvaluationJobTests(TestCase):
             self.assertEqual(db.get(Chunk, "a").quality_score, 0)
             self.assertGreater(db.get(Chunk, "b").quality_score, 0)
 
+    def test_report_tracks_partial_recall_missing_labels_and_inapplicable_cases(self):
+        with self.sessions.begin() as db:
+            db.get(EvaluationSet, "gold").version = "travel-v2"
+            db.get(EvaluationCase, "c1").expected_docs = ["doc-a", "doc-b", "doc-a"]
+            db.add(EvaluationCase(id="c3", set_id="gold", question="未标注来源的普通题"))
+        run_id = self.client.post(f"{PREFIX}/runs", json={
+            "set_id": "gold", "config_snapshot": {"evaluation_mode": "retrieval"},
+        }).json()["id"]
+        hits = [SimpleNamespace(chunk_id=f"p{i}", document_id="doc-a" if i < 5 else "doc-b",
+                                document_title="办法", score=1) for i in range(6)]
+        with patch.object(evaluation.retriever, "search", return_value=SimpleNamespace(
+                chunks=hits, routes=[], rerank_applied=False)):
+            jobs._execute(jobs._claim_next(), Event())
+        # 历史报告不能读取此刻的评测集版本。
+        with self.sessions.begin() as db:
+            db.get(EvaluationSet, "gold").version = "travel-v3"
+        report = self.client.get(f"{PREFIX}/runs/{run_id}").json()
+        self.assertEqual(report["id"], run_id)
+        self.assertEqual(report["config_snapshot"]["set_version"], "travel-v2")
+        self.assertEqual(report["case_count"], 3)
+        self.assertEqual(report["metrics"]["recall_at_5"], 0.5)
+        self.assertEqual(report["metric_stats"]["recall_at_5"],
+                         {"count": 1, "coverage": 0.3333, "eligible": 2, "missing": 1})
+        cases = {row["case_id"]: row for row in report["details"]}
+        self.assertEqual(cases["c1"]["missed_docs"], ["doc-b"])
+        self.assertIsNone(cases["c2"]["missed_docs"])
+        self.assertIsNone(cases["c3"]["missed_docs"])
+        self.assertIsNone(cases["c1"]["judge_status"])
+        self.assertIsNone(cases["c1"]["actual_action"])
+        self.assertIsNone(report["metrics"]["faithfulness"])
+        self.assertEqual(report["metric_stats"]["groundedness"]["eligible"], 0)
+        self.assertEqual(report["metric_stats"]["groundedness"]["missing"], 0)
+
+    def test_end_to_end_separates_clarification_and_no_evidence_with_complete_scores(self):
+        from app.services.query_understanding import QueryPlan
+
+        run_id = self.submit()["id"]
+        plans = [QueryPlan("缺少城市", "缺少城市", clarify="哪座城市？"), QueryPlan("无依据", "无依据")]
+        scores = {"faithfulness": 0, "answer_relevancy": 1, "context_precision": 0, "context_recall": 0}
+        with (
+            patch.object(evaluation, "understand", side_effect=plans),
+            patch.object(evaluation.retriever, "search", return_value=SimpleNamespace(
+                chunks=[], routes=[], rerank_applied=False)) as search,
+            patch.object(evaluation, "llm_available", return_value=True),
+            patch.object(evaluation, "_judge", return_value=scores),
+        ):
+            jobs._execute(jobs._claim_next(), Event())
+        search.assert_called_once()
+        report = self.client.get(f"{PREFIX}/runs/{run_id}").json()
+        self.assertEqual([r["actual_action"] for r in report["details"]], ["clarify", "refuse"])
+        self.assertEqual([r["judge_status"] for r in report["details"]], ["complete", "complete"])
+        self.assertEqual(report["metrics"]["faithfulness"], 0)
+        self.assertEqual(report["metric_stats"]["groundedness"]["missing"], 0)
+        self.assertEqual(report["metrics"]["refusal_accuracy"], 0.5)
+
     def test_retrieval_only_has_no_generation_and_distinguishes_missing_from_zero(self):
         run = self.client.post(f"{PREFIX}/runs", json={
             "set_id": "gold", "config_snapshot": {"evaluation_mode": "retrieval"},
@@ -248,7 +308,8 @@ class EvaluationJobTests(TestCase):
         status = self.status(run["id"])
         self.assertEqual(status["status"], "completed")
         self.assertEqual(status["recall_at_5"], 0.0)
-        self.assertEqual(status["metric_stats"]["recall_at_5"], {"count": 1, "coverage": 0.5})
+        self.assertEqual(status["metric_stats"]["recall_at_5"],
+                         {"count": 1, "coverage": 0.5, "eligible": 1, "missing": 0})
         self.assertIsNone(status["groundedness"])
         self.assertIsNone(status["refusal_accuracy"])
         self.assertEqual(status["metric_stats"]["groundedness"]["count"], 0)
@@ -271,5 +332,11 @@ class EvaluationJobTests(TestCase):
         self.assertIn("最长三天", judge.call_args.args[2])
         status = self.status(run_id)
         self.assertEqual(status["groundedness"], 0)
-        self.assertEqual(status["metric_stats"]["groundedness"], {"count": 1, "coverage": 0.5})
+        self.assertEqual(status["metric_stats"]["groundedness"],
+                         {"count": 1, "coverage": 0.5, "eligible": 2, "missing": 1})
+        self.assertEqual(status["metric_stats"]["answer_relevancy"]["missing"], 2)
+        rows = self.client.get(f"{PREFIX}/runs/{run_id}").json()["details"]
+        self.assertEqual([r["judge_status"] for r in rows], ["partial", "failed"])
+        self.assertEqual(rows[0]["missed_docs"], [])
+        self.assertEqual(rows[0]["actual_action"], "excerpt")
         self.assertIsNone(status["answer_relevancy"])

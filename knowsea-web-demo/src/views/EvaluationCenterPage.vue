@@ -39,9 +39,39 @@ const modeLabel = (run: EvalRunItem) => ({ retrieval: '纯检索', end_to_end: '
 const currentRuns = computed(() => runs.value.filter(r =>
   (r.set_id === selectedSet.value || (props.mode === 'reports' && !selectedSet.value)) &&
   (props.mode === 'sets' || props.mode === 'reports' || r.config_snapshot.evaluation_mode === evaluationMode.value)))
+const metricLabels: Record<string, string> = {
+  recall_at_5: 'Recall@5', mrr: 'MRR', hit_rate: '命中率', faithfulness: '答案忠实度',
+  answer_relevancy: '答案相关性', context_precision: '上下文精确率', context_recall: '上下文召回率',
+  refusal_accuracy: '拒答准确率',
+}
 function sample(run: EvalRunItem, key: string) {
   const stats = run.metric_stats?.[key === 'faithfulness' ? 'groundedness' : key]
-  return stats ? `有效 ${stats.count}/${run.case_count} · 覆盖 ${pct(stats.coverage)}` : '未记录覆盖率'
+  if (!stats) return '未记录覆盖率'
+  if (stats.eligible === 0) return '不适用'
+  if (stats.eligible == null || stats.missing == null) {
+    return `有效 ${stats.count}/${run.case_count ?? '—'} · 缺测未记录`
+  }
+  return `应测 ${stats.eligible} · 有效 ${stats.count} · 缺测 ${stats.missing}`
+}
+
+function sourceGap(row: EvalCaseDetail) {
+  if (row.missed_docs === undefined) return '未记录'
+  if (row.missed_docs === null) return row.should_refuse ? '不适用' : '未标注来源'
+  return row.missed_docs.join('、') || '无遗漏'
+}
+
+function actionDiff(row: EvalCaseDetail) {
+  const expected = row.should_refuse ? '拒答' : '作答'
+  const actual = row.actual_action && { answer: '作答', refuse: '拒答', clarify: '澄清', excerpt: '原文回放' }[row.actual_action]
+  const legacy = row.refused == null ? '未记录' : (row.refused ? '拒答（旧口径）' : '未拒答（旧口径）')
+  return `期望${expected} / 实际${actual || legacy}`
+}
+
+function judgeNote(row: EvalCaseDetail) {
+  const state = row.judge_status && {
+    unavailable: '裁判不可用', failed: '裁判未返回有效分数', partial: '部分缺分', complete: '评分完整',
+  }[row.judge_status]
+  return [state || '评分状态未记录', row.scores?.reason].filter(Boolean).join(' · ')
 }
 const latestRun = computed(() => currentRuns.value[0])
 const latest = computed(() => currentRuns.value.find(r => r.status === 'completed') || null)
@@ -193,7 +223,11 @@ async function removeSet(row: EvalSetDetail) {
 }
 
 const retrievalResult = (c: EvalCaseDetail) => {
-  if (!c.expected_docs.length) return { text: '无期望来源', type: 'info' as const }
+  if (!c.expected_docs.length) return { text: c.should_refuse ? '不适用' : '未标注', type: 'info' as const }
+  if (c.rank && c.missed_docs?.length) return { text: '部分命中', type: 'warning' as const }
+  if (c.rank && c.missed_docs === undefined && c.expected_docs.length > 1) {
+    return { text: `首命中第 ${c.rank}`, type: 'info' as const }
+  }
   if (c.rank === 1) return { text: '命中', type: 'success' as const }
   if (c.rank) return { text: `排序第 ${c.rank}`, type: 'warning' as const }
   return { text: '未召回', type: 'danger' as const }
@@ -316,6 +350,9 @@ onMounted(load)
           <el-table-column label="实际 Top-1" min-width="160" show-overflow-tooltip>
             <template #default="{ row }">{{ row.hits?.[0]?.document_title || '—' }}</template>
           </el-table-column>
+          <el-table-column label="前五条遗漏来源" min-width="155" show-overflow-tooltip>
+            <template #default="{ row }">{{ sourceGap(row) }}</template>
+          </el-table-column>
           <el-table-column label="判定" width="110">
             <template #default="{ row }"><el-tag size="small" :type="retrievalResult(row).type">{{ retrievalResult(row).text }}</el-tag></template>
           </el-table-column>
@@ -332,18 +369,19 @@ onMounted(load)
       </div>
       <el-alert v-else-if="!loading" class="section-alert" type="info" :closable="false" title="该评测集还没有评测记录，点击右上角「运行评测」开始" />
       <el-card class="section-card" shadow="never">
-        <template #header><span class="section-title">逐条评分<span class="section-desc">评分为空表示评测裁判不可用</span></span></template>
+        <template #header>
+          <div class="section-header"><span class="section-title">逐条评分<span class="section-desc">缺分不计入均值，零分计入</span></span>
+            <el-button v-if="latest" size="small" @click="openDetail(latest)">查看完整明细</el-button></div>
+        </template>
         <el-table :data="latestDetails" size="small" border v-loading="running">
           <el-table-column prop="question" label="问题" min-width="200" show-overflow-tooltip />
           <el-table-column label="忠实度" width="90"><template #default="{ row }">{{ pct(row.scores?.faithfulness as number) }}</template></el-table-column>
           <el-table-column label="相关性" width="90"><template #default="{ row }">{{ pct(row.scores?.answer_relevancy as number) }}</template></el-table-column>
-          <el-table-column label="拒答" width="90">
-            <template #default="{ row }">
-              <el-tag size="small" :type="row.refused === row.should_refuse ? 'success' : 'danger'">{{ row.refused ? '拒答' : '作答' }}</el-tag>
-            </template>
+          <el-table-column label="动作对照" min-width="180">
+            <template #default="{ row }">{{ actionDiff(row) }}</template>
           </el-table-column>
-          <el-table-column label="裁判评语" min-width="220" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.scores?.reason || '—' }}</template>
+          <el-table-column label="裁判状态与评语" min-width="220" show-overflow-tooltip>
+            <template #default="{ row }">{{ judgeNote(row) }}</template>
           </el-table-column>
         </el-table>
       </el-card>
@@ -379,9 +417,13 @@ onMounted(load)
       </el-card>
     </template>
 
-    <el-dialog v-model="detailVisible" title="评测明细" width="820px">
+    <el-dialog v-model="detailVisible" title="评测明细" width="min(1160px, 94vw)">
       <div v-if="detail" class="metrics">
-        <span v-for="(v, k) in detail.metrics" :key="k" class="metric">{{ k }}：{{ pct(v) }} · {{ sample(detail, String(k)) }}</span>
+        <span>运行号：{{ detail.id }}</span><span>评测集版本：{{ detail.config_snapshot.set_version || '未记录' }}</span>
+        <span>{{ modeLabel(detail) }} · 共 {{ detail.case_count ?? '—' }} 题</span>
+      </div>
+      <div v-if="detail" class="metrics">
+        <span v-for="(v, k) in detail.metrics" :key="k" class="metric">{{ metricLabels[k] || k }}：{{ pct(v) }} · {{ sample(detail, String(k)) }}</span>
       </div>
       <el-table :data="detail?.details || []" size="small" border max-height="440">
         <el-table-column prop="question" label="问题" min-width="200" />
@@ -390,7 +432,13 @@ onMounted(load)
           <template #default="{ row }"><span :class="{ refused: row.refused }">{{ row.answer }}</span><div>{{ row.model }} · {{ row.notes?.join('；') }}</div></template>
         </el-table-column>
         <el-table-column label="判定" width="110"><template #default="{ row }"><el-tag size="small" :type="retrievalResult(row).type">{{ retrievalResult(row).text }}</el-tag></template></el-table-column>
-        <el-table-column v-if="detail?.config_snapshot.evaluation_mode !== 'retrieval'" label="评语" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ row.scores?.reason || '—' }}</template></el-table-column>
+        <el-table-column label="前五条遗漏来源" min-width="155" show-overflow-tooltip>
+          <template #default="{ row }">{{ sourceGap(row) }}</template>
+        </el-table-column>
+        <template v-if="detail?.config_snapshot.evaluation_mode !== 'retrieval'">
+          <el-table-column label="动作对照" min-width="180"><template #default="{ row }">{{ actionDiff(row) }}</template></el-table-column>
+          <el-table-column label="裁判状态与评语" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ judgeNote(row) }}</template></el-table-column>
+        </template>
       </el-table>
     </el-dialog>
   </div>
