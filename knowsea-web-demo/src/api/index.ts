@@ -188,13 +188,13 @@ export const evaluationApi = {
 export const connectorApi = {
   list: () => get<ConnectorItem[]>('/connectors'),
   create: (body: {
-    name: string; kb_id: string; path: string; recursive?: boolean
+    name: string; kb_id: string; path: string; recursive?: boolean; interval_minutes?: number; cron?: string | null
     security_level?: string; department?: string; tags?: string[]
   }) => post<ConnectorItem>('/connectors', body),
-  update: (id: string, body: { name?: string; status?: 'active' | 'paused'; recursive?: boolean; path?: string }) =>
+  update: (id: string, body: { name?: string; status?: 'active' | 'paused'; recursive?: boolean; path?: string; interval_minutes?: number; cron?: string | null }) =>
     patch<ConnectorItem>(`/connectors/${id}`, body),
   remove: (id: string) => del<{ deleted: string }>(`/connectors/${id}`),
-  sync: (id: string) => post<SyncRunItem>(`/connectors/${id}/sync`, {}),
+  sync: (id: string, retryOf?: string) => post<SyncRunItem>(`/connectors/${id}/sync${retryOf ? `?retry_of=${encodeURIComponent(retryOf)}` : ''}`, {}),
   syncRuns: (connectorId?: string) => get<SyncRunItem[]>('/connectors/sync-runs', connectorId ? { connector_id: connectorId } : undefined),
   syncStats: () => get<SyncStats>('/connectors/sync-stats'),
 }

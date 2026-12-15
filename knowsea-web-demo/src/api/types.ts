@@ -486,6 +486,9 @@ export interface ConnectorItem {
   department?: string | null
   tags: string[]
   document_count: number
+  cron: string | null
+  interval_minutes: number
+  next_sync_at: string | null
   last_sync_at: string | null
   last_sync_status: string | null
   created_by?: string | null
@@ -493,6 +496,7 @@ export interface ConnectorItem {
 }
 
 export interface SyncRunItem {
+  trigger_type: 'manual' | 'scheduled' | 'retry'
   id: string
   connector_id: string
   connector_name?: string

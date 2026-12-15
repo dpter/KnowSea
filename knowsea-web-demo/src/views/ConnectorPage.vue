@@ -18,7 +18,7 @@ const runs = ref<SyncRunItem[]>([])
 const stats = ref<SyncStats | null>(null)
 const editing = ref<ConnectorItem | null>(null)
 const form = reactive({
-  visible: false, name: '', kb_id: '', path: '', recursive: true, security_level: '内部', department: '', tags: '',
+  cron: '', byCron: false, scheduled: false, minutes: 60, visible: false, name: '', kb_id: '', path: '', recursive: true, security_level: '内部', department: '', tags: '',
 })
 
 const anyRunning = computed(() => runs.value.some(r => r.status === 'running'))
@@ -46,6 +46,7 @@ async function reload() {
 function open(item?: ConnectorItem) {
   editing.value = item || null
   Object.assign(form, {
+    cron: item?.cron || '', byCron: !!item?.cron, scheduled: !!(item?.interval_minutes || item?.cron), minutes: item?.interval_minutes || 60,
     visible: true, name: item?.name || '', kb_id: item?.kb_id || '', path: item?.path || '',
     recursive: item ? item.recursive : true, security_level: item?.security_level || '内部',
     department: item?.department || '', tags: (item?.tags || []).join(', '),
@@ -54,12 +55,19 @@ function open(item?: ConnectorItem) {
 
 async function save() {
   if (!form.name.trim() || !form.path.trim()) return
+  if (form.scheduled && !form.byCron && (!Number.isInteger(form.minutes) || form.minutes < 1 || form.minutes > 10080)) {
+    ElMessage.warning('请填写 1～10080 分钟的整数间隔')
+    return
+  }
+  const cron = form.scheduled && form.byCron ? form.cron.trim() : null
+  if (cron === '') return ElMessage.warning('请填写五段 Cron 表达式')
+  const interval_minutes = form.scheduled && !form.byCron ? form.minutes : 0
   try {
     if (editing.value) {
-      await connectorApi.update(editing.value.id, { name: form.name.trim(), path: form.path.trim(), recursive: form.recursive })
+      await connectorApi.update(editing.value.id, { interval_minutes, cron, name: form.name.trim(), path: form.path.trim(), recursive: form.recursive })
     } else {
       await connectorApi.create({
-        name: form.name.trim(), kb_id: form.kb_id, path: form.path.trim(), recursive: form.recursive,
+        interval_minutes, cron, name: form.name.trim(), kb_id: form.kb_id, path: form.path.trim(), recursive: form.recursive,
         security_level: form.security_level, department: form.department.trim() || undefined,
         tags: form.tags.split(/[,，]/).map(s => s.trim()).filter(Boolean),
       })
@@ -104,10 +112,13 @@ async function remove(row: ConnectorItem) {
 }
 
 let timer: ReturnType<typeof setInterval> | null = null
-onMounted(async () => {
-  await reload()
-  // 有同步在跑时每 5 秒刷新一次
-  timer = setInterval(() => { if (anyRunning.value) load() }, 5000)
+onMounted(() => {
+  reload()
+  let ticks = 0
+  timer = setInterval(() => {
+    if (loading.value) return
+    if (anyRunning.value || (++ticks % 6 === 0 && connectors.value.some(c => c.next_sync_at))) reload()
+  }, 5000)
 })
 onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 </script>
@@ -134,6 +145,15 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
           </el-table-column>
           <el-table-column label="密级" width="80"><template #default="{ row }">{{ row.security_level }}</template></el-table-column>
           <el-table-column label="文档数" width="80"><template #default="{ row }">{{ row.document_count }}</template></el-table-column>
+          <el-table-column label="定时同步" min-width="185">
+            <template #default="{ row }">
+              <template v-if="row.interval_minutes || row.cron">
+                {{ row.cron ? `${row.cron} (UTC+8)` : `每 ${row.interval_minutes} 分钟` }}
+                <div class="sub">{{ row.next_sync_at ? `下次：${fmt(row.next_sync_at)}` : '已暂停' }}</div>
+              </template>
+              <span v-else class="sub">仅手动</span>
+            </template>
+          </el-table-column>
           <el-table-column label="上次同步" width="160">
             <template #default="{ row }">{{ fmt(row.last_sync_at) }}
               <el-tag v-if="row.last_sync_status" size="small" :type="row.last_sync_status === 'success' ? 'success' : 'danger'">{{ row.last_sync_status === 'success' ? '登记完成' : '失败' }}</el-tag>
@@ -166,6 +186,9 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
         <template #header><span class="section-title">同步记录</span></template>
         <el-table :data="runs" size="small" border>
           <el-table-column label="连接器" min-width="150"><template #default="{ row }">{{ row.connector_name || row.connector_id }}</template></el-table-column>
+          <el-table-column label="触发" width="70">
+            <template #default="{ row }">{{ row.trigger_type === 'scheduled' ? '定时' : row.trigger_type === 'retry' ? '重试' : '手动' }}</template>
+          </el-table-column>
           <el-table-column label="状态" width="90">
             <template #default="{ row }"><el-tag size="small" :type="row.status === 'success' ? 'success' : row.status === 'failed' ? 'danger' : 'primary'">{{ ({ success: '登记完成', failed: '失败', running: '同步中' } as Record<string, string>)[row.status] || row.status }}</el-tag></template>
           </el-table-column>
@@ -191,6 +214,15 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
         </el-form-item>
         <el-form-item label="来源目录"><el-input v-model="form.path" placeholder="服务器上的文件夹路径，例如 D:\\docs\\policy" /></el-form-item>
         <el-form-item label="包含子目录"><el-switch v-model="form.recursive" /></el-form-item>
+        <el-form-item label="定时同步">
+          <el-switch v-model="form.scheduled" />
+          <el-checkbox v-if="form.scheduled" v-model="form.byCron" style="margin-left:16px">使用 Cron（UTC+8）</el-checkbox>
+          <el-input v-if="form.scheduled && form.byCron" v-model="form.cron" maxlength="128" placeholder="分 时 日 月 周，例如 0 9 * * 1-5" />
+          <span v-if="form.scheduled && !form.byCron" style="margin-left: 16px">每
+            <el-input-number v-model="form.minutes" :min="1" :max="10080" :precision="0" /> 分钟
+          </span>
+          <p v-if="form.scheduled" class="hint">保存后按你的权限重新计时。停用连接器会暂停计划，重新启用后恢复计时。</p>
+        </el-form-item>
         <template v-if="!editing">
           <el-form-item label="文档密级">
             <el-select v-model="form.security_level" style="width: 100%">

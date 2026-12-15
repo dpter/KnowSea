@@ -5,7 +5,7 @@ import {
   User, Key, HomeFilled, Search, Operation, Aim, Collection, Reading,
   Bell, Folder, Promotion, InfoFilled, MagicStick, PieChart, Management as Server,
   Download, EditPen, View, Delete, Plus, CircleCheck, WarningFilled,
-  DataLine, Timer, Coin, Compass, Sort, Guide as Code, Menu as MenuIcon
+  Calendar, DataLine, Timer, Coin, Compass, Sort, Guide as Code, Menu as MenuIcon
 } from '@element-plus/icons-vue'
 
 export const iconMap: Record<string, any> = {
@@ -15,7 +15,7 @@ export const iconMap: Record<string, any> = {
   User, Key, HomeFilled, Search, Operation, Aim, Collection, Reading,
   Bell, Folder, Promotion, InfoFilled, MagicStick, PieChart, Server,
   Download, EditPen, View, Delete, Plus, CircleCheck, WarningFilled,
-  DataLine, Timer, Coin, Compass, Sort, Code, MenuIcon
+  Calendar, DataLine, Timer, Coin, Compass, Sort, Code, MenuIcon
 }
 
 export interface PageItem {
@@ -67,6 +67,7 @@ export const menuGroups: MenuGroup[] = [
         { id: 'retrieval-config', title: '检索配置', icon: 'Setting', view: 'retrieval' },
       ] },
       { id: 'jobs', title: '处理任务', icon: 'Operation', pages: [
+        { id: 'scheduler', title: '任务调度中心', icon: 'Calendar', view: 'scheduler' },
         { id: 'pipeline', title: '管线监控', icon: 'Operation', view: 'pipelineMonitor' },
         { id: 'retry', title: '失败重试', icon: 'RefreshRight', view: 'jobRetry' },
         { id: 'quality', title: '质量校验', icon: 'DataAnalysis', view: 'quality' },

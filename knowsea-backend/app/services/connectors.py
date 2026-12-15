@@ -163,7 +163,9 @@ def run_sync(connector_id: str, run_id: str) -> None:
         if connector is None or run is None:
             return
         try:
-            authorize_task(db,run.id,connector)
+            authorize_task(db, run.id, connector)
+            if connector.status != "active":
+                raise ConflictError("连接器已停用")
             files = scan(resolve_path(connector.path), connector.recursive)
             counts["scanned"] = len(files)
             for path in files:
@@ -195,21 +197,32 @@ def run_sync(connector_id: str, run_id: str) -> None:
         process_document(job_id, document_id)
 
 
+def lock_connector(db: Session, connector_id: str) -> Connector | None:
+    # 手动登记、定时调度和配置变更都锁同一行；SQLite 不支持 SELECT FOR UPDATE。
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(update(Connector).where(Connector.id == connector_id).values(status=Connector.status))
+    return db.get(Connector, connector_id, with_for_update=True, populate_existing=True)
+
+
+def running_sync(db: Session, connector_id: str) -> bool:
+    return db.scalar(select(SyncRun.id).where(
+        SyncRun.connector_id == connector_id, SyncRun.status == "running").limit(1).with_for_update()) is not None
+
+
 def start_sync(db: Session, connector: Connector) -> SyncRun:
     """登记一次同步；调用方提交后再调用 launch_sync 在后台执行。"""
-    if connector.status != "active":
-        raise ConflictError("连接器已停用", code="CONNECTOR_PAUSED")
-    resolve_path(connector.path)  # 目录失效时直接报错，不留下失败的同步记录
-    # 同一连接器的并发登记串行化；SQLite 不支持 SELECT FOR UPDATE。
-    if db.get_bind().dialect.name == "sqlite":
-        db.execute(update(Connector).where(Connector.id == connector.id).values(status=Connector.status))
-    current = db.get(Connector, connector.id, with_for_update=True, populate_existing=True)
+    current = lock_connector(db, connector.id)
     if not current or current.status != "active":
         raise ConflictError("连接器已停用", code="CONNECTOR_PAUSED")
-    running = db.scalar(select(SyncRun.id).where(
-        SyncRun.connector_id == connector.id, SyncRun.status == "running").limit(1).with_for_update())
-    if running:
+    if running_sync(db, current.id):
         raise ConflictError("该连接器正在同步中", code="SYNC_RUNNING")
+    return register_sync(db, current)
+
+
+def register_sync(db: Session, connector: Connector) -> SyncRun:
+    """仅在持有连接器行锁并排除运行中任务后调用。"""
+    ensure_knowledge_base(db, connector.kb_id)
+    resolve_path(connector.path)
     run = SyncRun(id=new_id("sync", 16), connector_id=connector.id, status="running", lease_expires_at=deadline())
     db.add(run)
     db.flush()

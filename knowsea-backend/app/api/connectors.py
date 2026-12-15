@@ -5,22 +5,25 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import permission
 from app.core.auth import AccessScope
-from app.core.errors import ForbiddenError, NotFoundError
+from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.core.utils import new_id
 from app.db.base import get_db
+from app.db.leases import now
 from app.db.models import Connector, KnowledgeBase, SyncRun
 from app.services import connectors
-from app.services.access import LEVELS, bind_task, limited, require
+from app.services.sync_scheduler import next_due
+from app.services.access import LEVELS, bind_task, event, limited, require
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
 
 
 class ConnectorCreate(BaseModel):
+    cron: str | None = Field(default=None, max_length=128)
+    interval_minutes: int = Field(default=0, ge=0, le=10080, strict=True)
     name: str = Field(min_length=1, max_length=128)
     kb_id: str
     path: str = Field(min_length=1, max_length=512, description="服务器上的目录路径")
@@ -31,10 +34,24 @@ class ConnectorCreate(BaseModel):
 
 
 class ConnectorUpdate(BaseModel):
+    cron: str | None = Field(default=None, max_length=128)
+    interval_minutes: int | None = Field(default=None, ge=0, le=10080, strict=True)
     name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     status: Optional[str] = Field(default=None, pattern="^(active|paused)$")
     recursive: Optional[bool] = None
     path: Optional[str] = Field(default=None, min_length=1, max_length=512)
+
+
+def _schedule(db: Session, item: Connector, scope: AccessScope, minutes: int, cron: str | None = None):
+    cron = (cron or "").strip() or None
+    due = next_due(now(), minutes, cron)
+    if due and scope.security_levels is not None and item.security_level not in scope.security_levels:
+        raise ForbiddenError("没有此密级的同步权限")
+    item.interval_minutes = minutes
+    item.cron = cron
+    item.scheduled_by = scope.user_id if due else None
+    item.next_sync_at = due if item.status == "active" else None
+    event(db, scope.user_id, "connector.schedule", item.id, interval_minutes=minutes, cron=cron, status=item.status)
 
 
 def _serialize(db: Session, item: Connector, kb_names: dict[str, str]) -> dict:
@@ -44,6 +61,7 @@ def _serialize(db: Session, item: Connector, kb_names: dict[str, str]) -> dict:
         "recursive": bool(item.recursive), "status": item.status,
         "security_level": item.security_level, "department": item.department, "tags": item.tags or [],
         "document_count": connectors.document_count(db, item),
+        "cron": item.cron, "interval_minutes": item.interval_minutes or 0, "next_sync_at": item.next_sync_at,
         "last_sync_at": item.last_sync_at, "last_sync_status": item.last_sync_status,
         "created_by": item.created_by, "created_at": item.created_at,
     }
@@ -51,6 +69,7 @@ def _serialize(db: Session, item: Connector, kb_names: dict[str, str]) -> dict:
 
 def _run_out(run: SyncRun) -> dict:
     return {
+        "trigger_type": run.trigger_type or "manual",
         "id": run.id, "connector_id": run.connector_id, "status": run.status,
         "scanned": run.scanned, "created": run.created, "updated": run.updated,
         "unchanged": run.unchanged, "duplicates": run.duplicates, "rejected": run.rejected,
@@ -106,6 +125,8 @@ def create_connector(
         security_level=payload.security_level, department=payload.department,
         tags=[t.strip() for t in payload.tags if t.strip()], created_by=scope.username or scope.user_id,
     )
+    if payload.interval_minutes or payload.cron:
+        _schedule(db, item, scope, payload.interval_minutes, payload.cron)
     db.add(item)
     db.commit()
     db.refresh(item)
@@ -120,10 +141,14 @@ def update_connector(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(permission('connectors')),
 ):
-    item = db.get(Connector, connector_id)
+    item = connectors.lock_connector(db, connector_id)
     if not item:
         raise NotFoundError("connector", connector_id)
     require(scope,'connectors',item.kb_id)
+    source_changed = ((payload.path is not None and payload.path.strip() != item.path)
+                      or (payload.recursive is not None and payload.recursive != item.recursive))
+    if source_changed and connectors.running_sync(db, connector_id):
+        raise ConflictError("同步期间不能修改来源范围", code="SYNC_RUNNING")
     if payload.path is not None and payload.path.strip() != item.path:
         connectors.resolve_path(payload.path)
         item.path = payload.path.strip()
@@ -133,6 +158,13 @@ def update_connector(
         item.status = payload.status
     if payload.recursive is not None:
         item.recursive = payload.recursive
+    minutes = item.interval_minutes or 0
+    if payload.interval_minutes is not None or "cron" in payload.model_fields_set:
+        _schedule(db, item, scope, payload.interval_minutes or 0, payload.cron)
+    elif payload.status == "paused":
+        item.next_sync_at = None
+    elif (minutes or item.cron) and (source_changed or payload.status == "active"):
+        _schedule(db, item, scope, minutes, item.cron)
     db.commit()
     db.refresh(item)
     kb_names = {kb.id: kb.name for kb in db.query(KnowledgeBase).all()}
@@ -145,14 +177,11 @@ def delete_connector(
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(permission('connectors')),
 ):
-    item = db.get(Connector, connector_id)
+    item = connectors.lock_connector(db, connector_id)
     if not item:
         raise NotFoundError("connector", connector_id)
     require(scope,'connectors',item.kb_id)
-    running = db.scalar(select(SyncRun.id).where(
-        SyncRun.connector_id == connector_id, SyncRun.status == "running").limit(1))
-    if running:
-        from app.core.errors import ConflictError
+    if connectors.running_sync(db, connector_id):
         raise ConflictError("连接器正在同步中，暂时不能删除", code="SYNC_RUNNING")
     db.query(Connector).filter(Connector.id == connector_id).delete()
     db.commit()
@@ -162,6 +191,7 @@ def delete_connector(
 @router.post("/{connector_id}/sync", status_code=202, summary="立即同步")
 def sync_connector(
     connector_id: str,
+    retry_of: str | None = None,
     db: Session = Depends(get_db),
     scope: AccessScope = Depends(permission('connectors')),
 ):
@@ -169,7 +199,16 @@ def sync_connector(
     if not item:
         raise NotFoundError("connector", connector_id)
     require(scope,'connectors',item.kb_id)
+    if scope.security_levels is not None and item.security_level not in scope.security_levels:
+        raise ForbiddenError("没有此密级的同步权限")
+    if retry_of:
+        original = db.get(SyncRun, retry_of)
+        if not original or original.connector_id != item.id or original.status != "failed":
+            raise ConflictError("仅可重试该连接器的失败任务")
     run = connectors.start_sync(db, item)
+    if retry_of:
+        run.trigger_type = "retry"
+        event(db, scope.user_id, "connector.retry", run.id, retry_of=retry_of)
     bind_task(db,run.id,scope,'connectors')
     db.commit()
     db.refresh(run)

@@ -333,6 +333,10 @@ class Connector(TimestampMixin, Base):
     security_level: Mapped[str] = mapped_column(String(20), default="内部", comment="同步进来的文档密级")
     department: Mapped[Optional[str]] = mapped_column(String(64), comment="同步进来的文档归属部门")
     tags: Mapped[list] = mapped_column(JSON, default=list, comment="同步进来的文档标签")
+    cron: Mapped[Optional[str]] = mapped_column(String(128))
+    interval_minutes: Mapped[Optional[int]] = mapped_column(Integer, default=0, comment="同步间隔，0 关闭")
+    next_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="下次定时同步 UTC")
+    scheduled_by: Mapped[Optional[str]] = mapped_column(String(64), comment="定时配置人的用户 ID")
     last_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="上次同步开始时间")
     last_sync_status: Mapped[Optional[str]] = mapped_column(String(20), comment="上次同步结果：success/failed")
     created_by: Mapped[Optional[str]] = mapped_column(String(64), comment="创建人")
@@ -368,6 +372,7 @@ class SyncRun(TimestampMixin, Base):
     """一次同步的执行记录。"""
 
     __tablename__ = "sync_runs"
+    trigger_type: Mapped[Optional[str]] = mapped_column(String(16), default="manual")
     execution_id: Mapped[Optional[str]] = mapped_column(String(64), comment="本次执行批次；入库时兼作切片版本")
     lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, comment="执行租约到期时间 UTC")
     __table_args__ = {**TABLE_OPTIONS, "comment": "同步记录表：每次同步扫描到的文件及处理结果"}

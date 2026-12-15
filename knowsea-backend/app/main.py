@@ -82,14 +82,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 预热向量与重排模型：首问从 11s 降到 300ms 以内
     threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
     from app.services.evaluation_jobs import run_worker
+    from app.services.sync_scheduler import run_scheduler
 
     stop_workers = threading.Event()
-    threading.Thread(target=recovery_loop, args=(stop_workers,), name="job-recovery", daemon=True).start()
-    threading.Thread(target=run_worker, args=(stop_workers,), name="evaluation-worker", daemon=True).start()
+    workers = [
+        threading.Thread(target=target, args=(stop_workers,), name=name, daemon=True)
+        for name, target in (("connector-scheduler", run_scheduler),
+                             ("job-recovery", recovery_loop), ("evaluation-worker", run_worker))
+    ]
+    for worker in workers:
+        worker.start()
     try:
         yield
     finally:
         stop_workers.set()
+        for worker in workers:
+            worker.join(timeout=1)
 
 
 def _warmup_models() -> None:

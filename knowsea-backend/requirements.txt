@@ -36,3 +36,6 @@ pycryptodome>=3.20.0
 python-docx>=1.1.0
 openpyxl>=3.1.0
 python-pptx>=0.6.23
+
+# 任务调度及本机资源采样
+croniter>=5,<7

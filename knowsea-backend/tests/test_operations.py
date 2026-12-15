@@ -21,7 +21,7 @@ from app.db.models import (ChatMessage, ChatSession, Chunk, Connector, Document,
                            ModelChangeLog, ResourceGrant, SyncRun, TaskAuthority, User)
 from app.main import app
 from app.schemas.retrieval import SearchRequest
-from app.services import billing, connectors, profiles, vector_admin
+from app.services import billing, connectors, profiles, sync_scheduler, vector_admin
 from app.db.models import IndexRun, Membership, DirectoryNode
 from app.services.access import bootstrap, resolve
 from app.services.model_tuning import embedding_batch
@@ -55,6 +55,7 @@ class OperationsTests(TestCase):
         self.enterContext(patch.dict(app.dependency_overrides, {current_scope: lambda: self.scope, get_db: database}))
         self.enterContext(patch.multiple(settings, retrieval_models_root='', milvus_metric_type='COSINE', auth_enabled=True, vector_store='keyword', rerank_enabled=True,
                                          connector_allowed_roots=str(self.root), embedding_dim=2, milvus_hybrid=True))
+        self.enterContext(patch.object(sync_scheduler, 'SessionLocal', self.sessions))
         self.enterContext(patch.object(connectors, 'SessionLocal', self.sessions))
         self.client = TestClient(app, base_url='http://testserver/api/v1/')
         self.addCleanup(self.client.close)
@@ -109,6 +110,78 @@ class OperationsTests(TestCase):
             self.assertEqual((result['vector_status'], result['edited_by']), ('ready', 'original'))
             self.assertEqual(retry('failed').status_code, 409)
             self.assertEqual(store.return_value.upsert.call_count, 2)
+
+    def create_connector(self, minutes=5):
+        result = self.client.post('connectors', json=dict(name='本地', path=str(self.root), kb_id='k',
+                                                         interval_minutes=minutes))
+        self.assertEqual(result.status_code, 201, result.text)
+        return result.json()
+
+    def due(self, ident):
+        with self.sessions.begin() as db:
+            db.get(Connector, ident).next_sync_at = now() - timedelta(minutes=10)
+
+    def test_schedule_overlap_and_execution_identity(self):
+        ident = self.create_connector()['id']
+        self.due(ident)
+        def claim(_):
+            with self.sessions.begin() as db:
+                return sync_scheduler.claim_due(db, ident)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            runs = [run for run in pool.map(claim, [1, 2]) if run]
+        self.assertEqual(len(runs), 1)
+        with self.sessions() as db:
+            self.assertEqual(db.get(TaskAuthority, runs[0].id).user_id, 'u')
+            self.assertGreater(db.get(Connector, ident).next_sync_at, now())
+        self.assertEqual(self.client.post(f'connectors/{ident}/sync').status_code, 409)
+        self.due(ident)
+        self.assertIsNone(claim(3))
+        connectors.run_sync(ident, runs[0].id)
+        history = self.client.get('connectors/sync-runs').json()
+        self.assertEqual([(r['trigger_type'], r['status']) for r in history], [('scheduled', 'success')])
+        with patch.object(connectors, 'launch_sync'):
+            self.assertEqual(self.client.post(f'connectors/{ident}/sync').status_code, 202)
+            self.due(ident)
+            self.assertIsNone(claim(4))
+
+    def test_schedule_pause_resume_disabled_and_revocation(self):
+        row = self.create_connector(0)
+        self.assertIsNone(row['next_sync_at'])
+        ident = row['id']
+        url = f'connectors/{ident}'
+        self.assertEqual(self.client.patch(url, json={'interval_minutes': -1}).status_code, 422)
+        self.assertTrue(self.client.patch(url, json={'interval_minutes': 3}).json()['next_sync_at'])
+        self.assertIsNone(self.client.patch(url, json={'status': 'paused'}).json()['next_sync_at'])
+        self.assertTrue(self.client.patch(url, json={'status': 'active'}).json()['next_sync_at'])
+        with self.sessions.begin() as db:
+            db.delete(db.get(ResourceGrant, 'grant'))
+        self.due(ident)
+        with patch.object(connectors, 'launch_sync') as launch:
+            sync_scheduler.dispatch_due(Event())
+            sync_scheduler.dispatch_due(Event())
+            launch.assert_not_called()
+        with self.sessions() as db:
+            run = db.scalars(select(SyncRun)).one()
+            self.assertEqual(run.status, 'failed')
+            self.assertIn('权限', run.message)
+            self.assertGreater(db.get(Connector, ident).next_sync_at, now())
+
+    def test_archived_kb_cannot_run_and_legacy_schema_upgrades(self):
+        ident = self.create_connector()['id']
+        self.due(ident)
+        with self.sessions.begin() as db:
+            db.get(KnowledgeBase, 'k').status = 'archived'
+        with self.sessions.begin() as db:
+            self.assertIsNone(sync_scheduler.claim_due(db, ident))
+        with self.engine.begin() as db:
+            for col in ('scheduled_by', 'interval_minutes', 'next_sync_at', 'cron'):
+                db.exec_driver_sql(f'ALTER TABLE connectors DROP COLUMN {col}')
+            db.exec_driver_sql('ALTER TABLE sync_runs DROP COLUMN trigger_type')
+        upgrade_ingest_schema(self.engine)
+        upgrade_ingest_schema(self.engine)
+        with self.sessions() as db:
+            self.assertEqual(db.get(Connector, ident).interval_minutes, 0)
+            self.assertEqual(db.scalars(select(SyncRun)).one().trigger_type, 'manual')
 
     def test_inference_validation_and_batch_persistence(self):
         url = 'models/runtime/embedding'
@@ -181,6 +254,29 @@ class OperationsTests(TestCase):
         self.assertEqual(data['trend'][0]['cost'], 0.00105)
         self.assertIsNone(billing.parse_usage(dict(total_tokens=15, prompt_tokens=1, completion_tokens=9))[1])
         self.assertEqual(self.client.put('billing/rate', json=dict(model='bad', input_price=-1, output_price=0)).status_code, 422)
+
+    def test_cron_timezone_invalid_and_retry_scope(self):
+        self.assertEqual(sync_scheduler.next_due(datetime(2026, 12, 11, 1), 0, '0 9 * * 1-5'), datetime(2026, 12, 14, 1))
+        ident = self.create_connector()['id']
+        url = 'connectors/' + ident
+        for expr in ['0 0 * *', '* * * * * *', '0 0 31 2 *', '99 0 * * *', '*/0 * * * *']:
+            self.assertEqual(self.client.patch(url, json=dict(cron=expr)).status_code, 400, expr)
+        self.assertEqual(self.client.patch(url, json=dict(cron='* * * * *', interval_minutes=2)).status_code, 400)
+        changed = self.client.patch(url, json=dict(cron='30 8 * * 1-5')).json()
+        self.assertEqual(changed['interval_minutes'], 0)
+        self.assertTrue(changed['next_sync_at'])
+        self.assertIsNone(self.client.patch(url, json={'status': 'paused'}).json()['next_sync_at'])
+        self.assertEqual(self.client.patch(url, json={'status': 'active'}).json()['cron'], '30 8 * * 1-5')
+        with self.sessions.begin() as db:
+            db.add(SyncRun(id='bad', connector_id=ident, status='failed'))
+        other = self.create_connector()['id']
+        self.assertEqual(self.client.post(f'connectors/{other}/sync?retry_of=bad').status_code, 409)
+        with patch.object(connectors, 'launch_sync'):
+            retried = self.client.post(url + '/sync?retry_of=bad').json()
+            self.assertEqual(retried['trigger_type'], 'retry')
+            self.assertNotEqual(retried['id'], 'bad')
+        self.scope.extra['tiers'].clear()
+        self.assertEqual(self.client.post(url + '/sync?retry_of=bad').status_code, 403)
 
     def add_profile(self, kind):
         settings.retrieval_models_root = str(self.root)

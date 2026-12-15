@@ -258,7 +258,10 @@ test('菜单与默认入口区分问答、阅读、复核和系统管理；系�
   assert.equal(navigation(['billing'], []).allowed('/model/models/billing'), true)
   assert.equal(navigation(['models'], []).allowed('/model/models/billing'), false)
   assert.equal(navigation(['vectors'], []).allowed('/model/models/vectorstore'), true)
+  assert.equal(navigation(['vectors'], []).allowed('/data/jobs/scheduler'), true)
   assert.equal(navigation(['models'], []).allowed('/model/models/vectorstore'), false)
+  assert.equal(navigation([], ['retry']).allowed('/data/jobs/scheduler'), true)
+  assert.equal(reader.allowed('/data/jobs/scheduler'), false)
   const review = navigation(['review'], ['review'])
   assert.equal(review.landing(), '/evaluation/feedback/queue')
   assert.equal(review.allowed('/evaluation/center/sets'), false)
@@ -415,6 +418,21 @@ test('质量校验按库、关键词与问题类型筛选，重试后刷新统�
   assert.equal(stats.length, 2)
 })
 
+test('连接器编辑回填定时设置，停用计划发送 0，独立于手动同步', async t => {
+  const calls = []
+  const page = setupPage(t, 'ConnectorPage', { connectorApi: {
+    list: async () => [], syncRuns: async () => [], syncStats: async () => ({}),
+    update: async (id, body) => calls.push({ id, ...body }),
+  } }, { mode: 'connectors' })
+  page.open({ id: 'c', name: '来源', path: 'folder', interval_minutes: 30 })
+  assert.equal(page.form.scheduled, true)
+  assert.equal(page.form.minutes, 30)
+  page.form.scheduled = false
+  await page.save()
+  assert.equal(calls[0].interval_minutes, 0)
+  assert.equal(calls[0].id, 'c')
+})
+
 test('重排使用已保存策略，按分数排序仍对应原候选', async t => {
   const calls = []
   const runtime = { kind: 'rerank', enabled: true, batch_size: 8, state: 'loaded' }
@@ -431,6 +449,32 @@ test('重排使用已保存策略，按分数排序仍对应原候选', async t 
   await page.infer()
   assert.deepEqual(calls[1].passages, ['候选一', '候选二'])
   assert.equal(page.ranking.value[0].text, '候选二')
+})
+
+test('修改连接器名称不丢失 Cron，调度中心仅请求已授权的数据并按失败记录重试', async t => {
+  const item = { id: 'source', name: '工资', path: 'fixtures', cron: '0 9 * * 1-5', interval_minutes: 0 }
+  const calls = []
+  const connectorApi = {
+    list: async () => [item], syncStats: async () => ({}),
+    syncRuns: async () => [{ id: 'failed', connector_id: item.id, status: 'failed', trigger_type: 'scheduled' }],
+    update: async (id, body) => calls.push({ id, ...body }),
+    sync: async (id, retry) => calls.push({ id, retry }),
+  }
+  const page = setupPage(t, 'ConnectorPage', { connectorApi }, { mode: 'connectors' })
+  page.open(item)
+  page.form.name = '更新名称'
+  await page.save()
+  assert.equal(calls[0].cron, item.cron)
+  assert.equal(calls[0].interval_minutes, 0)
+  const center = setupPage(t, 'SchedulerPage', { connectorApi }, {}, 'views', p => p === 'connectors')
+  await center.load()
+  center.open(item)
+  assert.equal(center.mode.value, 'cron')
+  center.mode.value = 'interval'
+  await center.save()
+  assert.deepEqual(calls[1], { id: item.id, interval_minutes: 60, cron: null })
+  await center.retry(center.records.value[0])
+  assert.deepEqual(calls[2], { id: item.id, retry: 'failed' })
 })
 
 test('成本统计区分免费和未知，修改草稿不覆盖历史单价', async t => {

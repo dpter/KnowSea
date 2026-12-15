@@ -20,6 +20,7 @@ const viewComponents: Record<string, () => Promise<any>> = {
   rerank: () => import('@/views/RetrievalModelPage.vue'),
   billing: () => import('@/views/BillingPage.vue'),
   vectors: () => import('@/views/VectorPage.vue'),
+  scheduler: () => import('@/views/SchedulerPage.vue'),
   chunkManage: () => import('@/views/ChunkManagePage.vue'),
   knowledgeBaseList: () => import('@/views/KnowledgeBaseListPage.vue'),
   documentManage: () => import('@/views/DocumentManagePage.vue'),
