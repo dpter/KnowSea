@@ -17,8 +17,10 @@ os.environ.setdefault("LOG_CONSOLE_ENABLE", "false")
 
 from fastapi.testclient import TestClient
 import httpx
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
+from pydantic import SecretStr
 from sqlalchemy.orm import sessionmaker
 
 from app.core.auth import AccessScope, hash_password
@@ -27,6 +29,7 @@ from app.db.base import Base, get_db
 from app.db.ingest_schema import upgrade_ingest_schema
 from app.db.models import Chunk, Document, IngestJob, KnowledgeBase, User
 from app.db.publication import published_chunk
+from app.import_process import tracing
 from app.integrations.parsers.base import ParsedBlock, ParsedDocument
 from app.integrations.parsers.mineru import MinerUParser
 from app.integrations.vectorstores.base import ScoredChunk
@@ -83,6 +86,83 @@ class IngestTests(TestCase):
     def search(self, query):
         return self.client.post(f"{PREFIX}/retrieval/search", json={"query": query,
             "knowledge_base_ids": ["test"], "threshold": 0.0}).json()["chunks"]
+
+    def langfuse_provider(self, respond):
+        self.patch_settings(langfuse_enabled=True, langfuse_base_url="http://langfuse.test/",
+                            langfuse_public_key="test-public", langfuse_secret_key=SecretStr("test-secret"),
+                            langfuse_ca_file="")
+        client_class = httpx.Client
+        with patch.object(tracing.httpx, "Client", side_effect=lambda **kwargs: client_class(
+            transport=httpx.MockTransport(respond), **kwargs,
+        )) as make_client:
+            provider = tracing._make_provider()
+        self.addCleanup(provider.shutdown)
+        self.assertFalse(make_client.call_args.kwargs["follow_redirects"])
+        self.assertFalse(make_client.call_args.kwargs["trust_env"])
+        self.enterContext(patch.object(tracing, "_tracer", return_value=provider.get_tracer("test")))
+        return provider
+
+    def test_langfuse_graph_traces_include_only_safe_metadata(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200)
+
+        provider = self.langfuse_provider(respond)
+        good = self.upload(("private-filename.md", b"# Test\n\nprivate-body"))["items"][0]
+        bad = self.upload(("bad-encoding.txt", b"\xff"))["items"][0]
+        self.assertEqual(self.job(good)["status"], "success")
+        self.assertEqual(self.job(bad)["status"], "failed")
+        self.assertTrue(provider.force_flush())
+
+        by_trace = {}
+        for request in requests:
+            self.assertEqual(str(request.url), "http://langfuse.test/api/public/otel/v1/traces")
+            self.assertEqual(request.headers["authorization"], "Basic dGVzdC1wdWJsaWM6dGVzdC1zZWNyZXQ=")
+            self.assertEqual(request.headers["content-type"], "application/x-protobuf")
+            for secret in (b"private-filename", b"private-body", b"test-secret", b"bad-encoding.txt",
+                           "必须使用 UTF-8".encode()):
+                self.assertNotIn(secret, request.content)
+            payload = ExportTraceServiceRequest.FromString(request.content)
+            for resource in payload.resource_spans:
+                for scope in resource.scope_spans:
+                    for span in scope.spans:
+                        self.assertFalse(span.events)
+                        self.assertLessEqual(span.start_time_unix_nano, span.end_time_unix_nano)
+                        by_trace.setdefault(span.trace_id, []).append(span)
+        traces = {}
+        for spans in by_trace.values():
+            root = next(span for span in spans if not span.parent_span_id)
+            for span in spans:
+                if span is not root:
+                    self.assertEqual(span.parent_span_id, root.span_id)
+            metadata = {attr.key: attr.value.string_value for attr in root.attributes}
+            traces[metadata["langfuse.trace.metadata.job_id"]] = {span.name: span for span in spans}
+        self.assertEqual(set(traces[good["job_id"]]), {"knowsea.ingest", "entry", "parse_text", "split", "index", "publish"})
+        failed = traces[bad["job_id"]]
+        self.assertEqual(set(failed), {"knowsea.ingest", "entry", "parse_text"})
+        self.assertEqual(failed["parse_text"].status.code, 2)
+        self.assertEqual(failed["knowsea.ingest"].status.code, 2)
+
+    def test_ingest_does_not_depend_on_langfuse_export(self):
+        def respond(request):
+            raise httpx.ConnectError("private-upstream-error", request=request)
+
+        provider = self.langfuse_provider(respond)
+        with self.assertLogs("knowsea.ingest.trace", level="WARNING") as logs:
+            item = self.upload(("valid.md", b"# Test\n\nvalid body"))["items"][0]
+            self.assertEqual(self.job(item)["status"], "success")
+            provider.force_flush()
+        self.assertIn("不影响入库", " ".join(logs.output))
+        self.assertNotIn("private-upstream-error", " ".join(logs.output))
+
+    def test_disabled_langfuse_does_not_initialize_tracer(self):
+        self.patch_settings(langfuse_enabled=False)
+        with patch.object(tracing, "_tracer") as tracer:
+            item = self.upload(("valid.md", b"# Test\n\nvalid body"))["items"][0]
+            self.assertEqual(self.job(item)["status"], "success")
+        tracer.assert_not_called()
 
     def test_partial_batch_same_name_and_duplicate(self):
         result = self.upload(("same.md", b"# Setup\n\nalpha"), ("bad.docx", b"wrong"),

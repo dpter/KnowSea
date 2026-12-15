@@ -17,6 +17,7 @@ from app.db.models import Chunk, Document, IngestJob
 from app.db.publication import check_connector_target
 from app.import_process.main_graph import ImportRun, WorkflowError, build_import_graph
 from app.import_process.run_log import append_run_log, emit_run_log
+from app.import_process.tracing import trace_ingest
 from app.services.access import authorize_task, bind_task
 
 logger = logging.getLogger("knowsea.ingest")
@@ -81,7 +82,9 @@ def process_document(job_id: str, document_id: str) -> None:
                 authorize_task(db,job.id,doc)
                 run = ImportRun(db, doc, job, started)
                 with heartbeat(SessionLocal, IngestJob, job_id, execution_id):
-                    build_import_graph(run).invoke({})
+                    with trace_ingest(job_id, job.attempt, execution_id) as trace:
+                        run.trace = trace
+                        build_import_graph(run).invoke({})
             except Exception as exc:
                 db.rollback()
                 try:

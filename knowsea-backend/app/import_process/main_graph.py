@@ -21,6 +21,7 @@ from app.db.publication import retire_connector_versions
 from app.import_process.context import build_context_notes
 from app.import_process.run_log import LogLevel, append_run_log, emit_run_log
 from app.import_process.source import restore_source, supported_suffixes
+from app.import_process.tracing import IngestTrace, trace_node
 from app.integrations.parsers import get_parser
 from app.integrations.parsers.base import ParsedDocument
 from app.integrations.parsers.mineru import MinerUParser
@@ -49,6 +50,7 @@ class WorkflowError(RuntimeError):
 class ImportRun:
     def __init__(self, db: Session, document: Document, job: IngestJob, started: float):
         self.db, self.document, self.job = db, document, job
+        self.trace: IngestTrace | None = None
         # Each attempt gets fresh IDs, so an old or failed run cannot overwrite a published index.
         self.revision = job.execution_id
         if not self.revision:
@@ -345,7 +347,7 @@ def build_import_graph(run: ImportRun):
     graph = StateGraph(ImportState)
     for name in ("entry", "parse_pdf", "parse_text", "parse_office", "enhance_images", "split", "embed",
                  "index", "publish"):
-        graph.add_node(name, getattr(run, name))
+        graph.add_node(name, trace_node(name, getattr(run, name), run.trace))
     graph.add_edge(START, "entry")
     graph.add_conditional_edges("entry", _parse_route,
                                 {"pdf": "parse_pdf", "text": "parse_text", "office": "parse_office"})

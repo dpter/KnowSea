@@ -12,6 +12,10 @@ minio>=7.2.0
 # 入库管线编排
 langgraph>=1.0,<2
 
+# Langfuse ingestion tracing via OTLP/HTTP; no automatic content collection
+opentelemetry-sdk>=1.36,<2
+opentelemetry-exporter-otlp-proto-common>=1.36,<2
+
 # Milvus 向量库 + BGE-M3 嵌入模型（真实向量检索）
 pymilvus>=2.5.0
 pymilvus-model>=0.2.0

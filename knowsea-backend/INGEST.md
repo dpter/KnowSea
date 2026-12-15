@@ -21,6 +21,25 @@
 
 同一批关键消息也写入后端结构化日志（默认 `logs/app.log`）。只想看应用日志时，用 Git Bash 运行 `bash scripts/logs.sh --app`，或用 PowerShell 运行 `Get-Content .\logs\app.log -Tail 40 -Wait`；用 `job=任务ID` 区分并行任务。
 
+## 接入内网 Langfuse（可选）
+
+默认不上报追踪，原有任务日志照常使用。已有[自托管 Langfuse](https://langfuse.com/self-hosting)（支持 OTLP HTTP 的 v3.22.0 或以上）时，在 Langfuse 项目设置中创建 API Key，更新后端依赖，在后端 `.env` 或服务环境中配置后重启：
+
+```dotenv
+LANGFUSE_ENABLED=true
+LANGFUSE_BASE_URL=https://langfuse.intranet.example
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+# 可选：内网 HTTPS 使用私有 CA 时，填写 PEM CA 证书包的绝对路径
+LANGFUSE_CA_FILE=
+```
+
+`LANGFUSE_BASE_URL` 是服务根地址，不带 `/api/public/otel`；后端会直接向该实例的 `/api/public/otel/v1/traces` 发请求，不会回退至云端，也不会使用环境代理或跟随重定向。生产环境建议使用 HTTPS，不把真实密钥提交到仓库。
+
+上传一份可正常入库的 Markdown 和一份 UTF-8 编码无效的 `.txt`，在 Langfuse **Tracing** 里查看 `knowsea.ingest`，可按根轨迹 metadata 中的 `job_id` 与「管线监控」关联。每次执行有独立轨迹，包含重试计数 `attempt`、执行 ID 和实际运行节点的起止时间、结果、固定错误分类。不会上报文件名、路径、正文、图状态、提示词、异常原文或堆栈。这次只采集入库图，不采集问答、模型调用和 token 用量。
+
+追踪在后台按批发送；Langfuse 超时、未配置完整或不可用时不阻塞入库，也不影响任务状态。失败时查 `knowsea.ingest.trace` 日志；发送失败或队列满时可能丢失轨迹，以 KnowSea 的任务状态为准。回滚只需设置 `LANGFUSE_ENABLED=false` 后重启，无需迁移数据库。
+
 ## Windows 后端依赖
 
 PowerShell 和 Git Bash 启动脚本都使用 `knowsea-backend/knowsea/Scripts/python.exe`。

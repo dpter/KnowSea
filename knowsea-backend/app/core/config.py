@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     log_file_level: str = "INFO"
     log_file_retention: str = "7 days"
 
+    langfuse_enabled: bool = False
+    langfuse_base_url: str = ""
+    langfuse_public_key: str = ""
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_ca_file: str = ""
+
     # ---- 检索与模型 ----
     retrieve_mode: Literal["vector", "bm25", "hybrid"] = "hybrid"
     min_confidence: float = 0.15
