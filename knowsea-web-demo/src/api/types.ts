@@ -49,6 +49,7 @@ export interface KnowledgeBaseInput {
 }
 
 export interface DocumentItem {
+  source_type: string
   id: string
   kb_id: string
   title: string

@@ -22,7 +22,7 @@ def overview(
     scope: AccessScope = Depends(permission('overview')),
 ) -> dict:
     kb_count = db.scalar(func.count(KnowledgeBase.id)) or 0
-    doc_count = db.scalar(func.count(Document.id)) or 0
+    doc_count = db.scalar(select(func.count(Document.id)).where(Document.status != "deleted")) or 0
     chunk_count = db.scalar(select(func.count(Chunk.id)).select_from(Chunk).join(Document).where(published_chunk())) or 0
 
     # 数据库时间是无时区 UTC；按 UTC+8 的自然日取半开区间，卡片和趋势共用一次聚合。

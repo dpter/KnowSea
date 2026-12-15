@@ -18,6 +18,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import FileResponse
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -41,11 +42,14 @@ from app.db.models import (
     IngestJob,
     KnowledgeBase,
     ResourceGrant,
+    UploadHead,
+    UploadVersion,
 )
-from app.db.publication import published_chunk
+from app.db.publication import check_connector_target, published_chunk, upload_head, version_ids
 from app.import_process.source import (
     BUFFER_SIZE,
     managed_path,
+    restore_source,
     stage_upload,
     supported_suffixes,
 )
@@ -111,6 +115,8 @@ def _load_document(db: Session, scope: AccessScope, document_id: str) -> Documen
     doc = db.get(Document, document_id)
     if not doc:
         raise NotFoundError("document", document_id)
+    if doc.status == "deleted":
+        raise NotFoundError("document", document_id)
     _assert_kb(scope, doc.kb_id)
     require(scope, 'read', doc.kb_id)
     _assert_level(scope, doc)
@@ -125,7 +131,7 @@ def _apply_scope(stmt, scope: AccessScope, kb_column=Document.kb_id):
         if 'tiers' in scope.extra:
             operators = operational_kbs(scope, scope.kb_ids)
             stmt = stmt.where(or_(Document.kb_id.in_(operators), published_chunk()))
-    return stmt.where(*conditions(scope))
+    return stmt.where(Document.status != "deleted", *conditions(scope))
 
 
 def _upload_rights(scope, kb_id, level):
@@ -185,7 +191,7 @@ def list_kb(
         kb_ids = [kb.id for kb in items]
         # 只聚合本页的库，不读取文档实体或切片正文，且不受文档分页上限影响。
         documents = _apply_scope(select(Document.kb_id, func.count(Document.id)).where(
-            Document.kb_id.in_(kb_ids), Document.status != "deleted",
+            Document.kb_id.in_(kb_ids),
         ), scope).group_by(Document.kb_id)
         chunks = _apply_scope(select(Document.kb_id, func.count(Chunk.id)).select_from(Document)
             .join(Chunk, Chunk.document_id == Document.id).where(
@@ -497,6 +503,116 @@ def get_document(
     return result
 
 
+def _family(db, doc):
+    if doc.source_type == "connector" and doc.origin_uri:
+        return and_(Document.kb_id == doc.kb_id, Document.source_type == "connector",
+                    Document.origin_uri == doc.origin_uri)
+    link = db.get(UploadVersion, doc.id)
+    return Document.id.in_(version_ids(link.series_id)) if link else Document.id == doc.id
+
+
+def _locked_versions(db, doc):
+    rows = db.scalars(select(Document).where(_family(db, doc)).order_by(Document.id)
+                      .with_for_update().execution_options(populate_existing=True)).all()
+    if any(d.active_job_id for d in rows) or doc.status == "deleted":
+        raise ConflictError("文档已删除或有版本正在处理，请刷新后再试")
+    return rows
+
+
+def _transition(db, scope, doc, status):
+    if status not in ("inactive", "ready", "deleted"):
+        raise BadRequestError("无效的文档状态")
+    head = upload_head(db, doc)
+    versions = _locked_versions(db, doc)
+    if status == "deleted":
+        doc.managed_hash = None
+        return
+    if status == "inactive":
+        if doc.status != "ready":
+            raise ConflictError("仅生效文档可停用")
+        return
+    if doc.status != "inactive" or not db.scalar(select(Chunk.id).where(
+            Chunk.document_id == doc.id, Chunk.vector_status == "ready",
+            Chunk.ingest_revision == doc.active_revision).limit(1)):
+        raise ConflictError("只有已完成索引的停用版本可启用")
+    if head:
+        head.target_id = doc.id
+    elif doc.source_type == "connector":
+        check_connector_target(db, doc)
+    for old in versions:
+        if old.id != doc.id and old.status == "ready":
+            if not head:
+                raise ConflictError("其他版本已生效，请通过来源同步换版")
+            _load_document(db, scope, old.id)
+            old.status = "inactive"
+
+
+@doc_router.get("/{document_id}/source", summary="下载受管原件")
+def document_source(document_id: str, db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+    doc = _load_document(db, scope, document_id)
+    path = restore_source(doc)
+    event(db, scope.user_id, 'document.download', doc.id)
+    db.commit()
+    return FileResponse(path, filename=doc.title, media_type="application/pdf" if path.suffix == ".pdf"
+                        else "application/octet-stream", headers={"Cache-Control": "private, no-store"})
+
+
+@doc_router.get("/{document_id}/versions", response_model=list[DocumentOut])
+def document_versions(document_id: str, db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
+    doc = _load_document(db, scope, document_id)
+    return db.scalars(select(Document).where(_family(db, doc), Document.status != 'deleted', *conditions(scope))
+                      .order_by(Document.created_at.desc(), Document.id.desc())).all()
+
+
+@doc_router.post("/{document_id}/versions", status_code=202, response_model=JobOut)
+def upload_version(document_id: str, background_tasks: BackgroundTasks, file: UploadFile = File(...),
+                   version: str = Form(..., max_length=32), db: Session = Depends(get_db),
+                   scope: AccessScope = Depends(current_scope)):
+    doc = _load_document(db, scope, document_id)
+    require(scope, 'manage', doc.kb_id)
+    _upload_rights(scope, doc.kb_id, doc.security_level)
+    version = version.strip()
+    if not version or doc.source_type != 'upload' or db.get(KnowledgeBase, doc.kb_id).status != 'active':
+        raise BadRequestError("请为启用库的上传文档指定版本号")
+    ident = new_id('doc', 32)
+    filename = PurePosixPath((file.filename or '').replace(chr(92), '/')).name
+    if not filename or len(filename) > 255 or any(ord(c) < 32 for c in filename):
+        raise BadRequestError("文件名无效")
+    path, digest, size = stage_upload(file.file, filename, ident, settings.max_upload_mb * BUFFER_SIZE)
+    committed = False
+    try:
+        head = upload_head(db, doc)
+        versions = _locked_versions(db, doc)
+        if doc.status != 'ready' or any(d.version == version for d in versions):
+            raise ConflictError("请从生效版本更新，并填写未使用的版本号")
+        if not head:
+            head = UploadHead(series_id=doc.id, target_id=ident)
+            db.add_all([head, UploadVersion(document_id=doc.id, series_id=doc.id, label=doc.version)])
+        head.target_id = ident
+        candidate = Document(id=ident, kb_id=doc.kb_id, title=filename, version=version, source_type='upload',
+                             source_uri=str(path), department=doc.department, security_level=doc.security_level,
+                             valid_to=doc.valid_to, tags=doc.tags, uploader=scope.username, content_hash=digest,
+                             managed_hash=digest, file_size=size, status='uploaded')
+        db.add(candidate)
+        db.flush()
+        db.add(UploadVersion(document_id=ident, series_id=head.series_id, label=version))
+        policy = db.get(DocumentPolicy, doc.id)
+        if policy:
+            db.add(DocumentPolicy(document_id=ident, principals=policy.principals))
+        job = enqueue(db, candidate, scope.username, actor=scope, action='edit')
+        event(db, scope.user_id, 'document.version', ident, previous=doc.id, version=version)
+        db.commit()
+        committed = True
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("文件内容或版本号重复，请刷新后重试") from exc
+    finally:
+        if not committed:
+            path.unlink(missing_ok=True)
+    background_tasks.add_task(process_document, job.id, ident)
+    return job
+
+
 @doc_router.patch("/{document_id}", response_model=DocumentOut, summary="更新文档元数据")
 def update_document(
     document_id: str,
@@ -505,8 +621,12 @@ def update_document(
     scope: AccessScope = Depends(current_scope),
 ):
     doc = _load_document(db, scope, document_id)
-    require(scope, 'manage' if payload.status == 'deleted' else 'edit', doc.kb_id)
-    event(db,scope.user_id,'document.update',doc.id)
+    require(scope, 'manage' if payload.status in ('deleted', 'ready') else 'edit', doc.kb_id)
+    if "status" in payload.model_fields_set:
+        _transition(db, scope, doc, payload.status)
+    if "version" in payload.model_fields_set and db.get(UploadVersion, doc.id):
+        raise ConflictError("已有版本历史，请通过上传新版变更版本号")
+    event(db,scope.user_id,'document.update',doc.id, status=payload.status)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(doc, key, value)
     db.commit()

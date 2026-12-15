@@ -2,11 +2,82 @@
 import { auth } from '@/stores/auth'
 import { get, put } from '@/api/client'
 import { catalog, principals } from '@/api/access'
+import DocumentPreview from '@/components/DocumentPreview.vue'
 import KnowledgeSelect from '@/components/KnowledgeSelect.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { documentApi } from '@/api'
 import type { DocumentItem, DocumentStats, Page } from '@/api/types'
+
+const preview = ref<InstanceType<typeof DocumentPreview>>()
+const versions = ref<DocumentItem[]>([])
+const versionDoc = ref<DocumentItem>()
+const versionOpen = ref(false)
+const versionsLoading = ref(false)
+const uploading = ref(false)
+const versionLabel = ref('')
+const file = ref<File>()
+const fileInput = ref<HTMLInputElement>()
+const activeVersion = computed(() => versions.value.find(v => v.status === 'ready'))
+const versionPending = computed(() => versions.value.some(v => v.status === 'reprocessing'))
+const statusLabels: Record<string, string> = {
+  ready: '已生效', inactive: '已停用', reprocessing: '处理中', failed: '处理失败',
+  uploaded: '已上传', expired: '已过期', parsed: '已解析',
+}
+let versionSeq = 0
+
+async function showVersions(doc: DocumentItem) {
+  const seq = ++versionSeq
+  versionDoc.value = doc
+  versionOpen.value = versionsLoading.value = true
+  versionLabel.value = ''
+  file.value = undefined
+  versions.value = []
+  try {
+    const list = await documentApi.versions(doc.id)
+    if (seq === versionSeq) versions.value = list
+  } catch (e: any) { ElMessage.error(e.message) }
+  finally { if (seq === versionSeq) versionsLoading.value = false }
+}
+
+function pickVersion(event: Event) {
+  file.value = (event.target as HTMLInputElement).files?.[0]
+}
+
+async function uploadVersion() {
+  const doc = activeVersion.value
+  if (!doc || !file.value || !versionLabel.value.trim() || uploading.value) return
+  const data = new FormData()
+  data.append('file', file.value)
+  data.append('version', versionLabel.value.trim())
+  uploading.value = true
+  try {
+    await documentApi.uploadVersion(doc.id, data)
+    ElMessage.success('新版已提交处理，索引成功后自动替换旧版')
+    if (fileInput.value) fileInput.value.value = ''
+    if (versionOpen.value) await showVersions(doc)
+    await load()
+  } catch (e: any) { ElMessage.error(e.message) }
+  finally { uploading.value = false }
+}
+
+async function changeStatus(row: DocumentItem, status: 'ready' | 'inactive' | 'deleted') {
+  const action = { ready: '启用', inactive: '停用', deleted: '删除' }[status]
+  const detail = {
+    ready: '如已有生效版本，它将被停用。', inactive: '该版本将不再参与问答。',
+    deleted: '仅移除这个版本，保留后台原件和审计记录。不会自动恢复旧版。',
+  }[status]
+  try {
+    await ElMessageBox.confirm(`确定${action}《${row.title}》${row.version}？${detail}`, `${action}文档`, {
+      confirmButtonText: action, cancelButtonText: '取消', type: 'warning',
+    })
+    await documentApi.status(row.id, status)
+    ElMessage.success(`已${action}文档`)
+    if (versionOpen.value) await showVersions(row)
+    if (rows.value.length === 1 && page.value > 1 && (status === 'deleted' || filters.status)) page.value--
+    await load()
+  } catch (e: any) { if (e?.message) ElMessage.error(e.message) }
+}
 
 const loading = ref(false)
 const rows = ref<DocumentItem[]>([])
@@ -107,6 +178,9 @@ async function savePolicy(){
           <el-option label="已生效" value="ready" />
           <el-option label="上传中" value="uploaded" />
           <el-option label="解析中" value="parsed" />
+          <el-option label="已停用" value="inactive" />
+          <el-option label="处理中" value="reprocessing" />
+          <el-option label="处理失败" value="failed" />
           <el-option label="已过期" value="expired" />
         </el-select>
         <el-button type="primary" @click="search">搜索</el-button>
@@ -132,7 +206,7 @@ async function savePolicy(){
         </el-table-column>
         <el-table-column label="状态" width="95">
           <template #default="{ row }">
-            <el-tag size="small" effect="light" :type="statusType(row.status)">{{ row.status }}</el-tag>
+            <el-tag size="small" effect="light" :type="statusType(row.status)">{{ statusLabels[row.status] || row.status }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="切片" width="75">
@@ -158,7 +232,44 @@ async function savePolicy(){
         <el-table-column label="权限" width="85" fixed="right" v-if="auth.hasResource('manage')"><template #default="{row}">
           <el-button v-if="auth.can('manage',row.kb_id) && row.source_type!=='connector'" link type="primary" @click="editPolicy(row)">设置</el-button>
         </template></el-table-column>
+        <el-table-column label="操作" fixed="right" width="250">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="preview?.open(row.id, row.title)">预览</el-button>
+            <el-button link type="primary" @click="preview?.download(row.id, row.title)">下载</el-button>
+            <el-button link type="primary" @click="showVersions(row)">版本</el-button>
+            <el-button v-if="row.status === 'ready' && auth.can('edit', row.kb_id)" link @click="changeStatus(row, 'inactive')">停用</el-button>
+            <el-button v-if="row.status === 'inactive' && auth.can('manage', row.kb_id)" link @click="changeStatus(row, 'ready')">启用</el-button>
+            <el-button v-if="auth.can('manage', row.kb_id)" link type="danger" @click="changeStatus(row, 'deleted')">删除</el-button>
+          </template>
+        </el-table-column>
       </el-table>
+      <DocumentPreview ref="preview" />
+      <el-dialog v-model="versionOpen" title="文档版本" width="min(760px,95vw)" destroy-on-close>
+        <div class="filters">
+          <strong>{{ versionDoc?.title }}</strong>
+          <el-button link type="primary" :disabled="versionsLoading || uploading" @click="versionDoc && showVersions(versionDoc)">刷新版本</el-button>
+        </div>
+        <el-table v-loading="versionsLoading" :data="versions" max-height="340">
+          <el-table-column prop="version" label="版本" width="90" />
+          <el-table-column prop="title" label="文件名" min-width="140" show-overflow-tooltip />
+          <el-table-column label="上传日期" width="120"><template #default="{ row }">{{ row.created_at.slice(0,10) }}</template></el-table-column>
+          <el-table-column label="状态" width="100"><template #default="{ row }">{{ statusLabels[row.status] || row.status }}</template></el-table-column>
+          <el-table-column label="操作" width="170"><template #default="{ row }">
+            <el-button link type="primary" @click="preview?.download(row.id, row.title)">下载</el-button>
+            <el-button v-if="row.status === 'inactive' && row.source_type === 'upload' && auth.can('manage',row.kb_id)" link type="primary" :disabled="versionPending" @click="changeStatus(row, 'ready')">恢复此版</el-button>
+          </template></el-table-column>
+        </el-table>
+        <p v-if="versionDoc?.source_type === 'connector'">连接器文档请在来源目录更新后重新同步。</p>
+        <p v-else-if="versionPending">新版正在处理，完成后请刷新。处理失败不会替换原生效版本。</p>
+        <template v-else-if="activeVersion && auth.can('manage', activeVersion.kb_id) && auth.can('edit', activeVersion.kb_id)">
+          <p>新版继承当前版本的密级、访问名单和有效期，入库成功后自动切换。</p>
+          <div class="filters">
+            <el-input v-model="versionLabel" maxlength="32" placeholder="新版本号，如 V2.0" style="width: 175px" />
+            <input ref="fileInput" type="file" aria-label="选择新版文件" @change="pickVersion" />
+            <el-button type="primary" :loading="uploading" :disabled="!file || !versionLabel.trim()" @click="uploadVersion">上传新版</el-button>
+          </div>
+        </template>
+      </el-dialog>
       <el-dialog v-model="policy.visible" title="文档权限" width="min(500px,95vw)">
         <p>{{policy.title}}</p><el-form label-position="top">
           <el-form-item label="密级"><el-select v-model="policy.level"><el-option v-for="s in auth.user.value?.securityLevels" :key="s" :value="s" :label="s"/></el-select></el-form-item>

@@ -47,7 +47,7 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
   return qs ? `${url}?${qs}` : url
 }
 
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function requestResponse(path: string, options: RequestOptions = {}): Promise<Response> {
   const { query, headers, anonymous, ...rest } = options
   let response: Response
   try {
@@ -60,12 +60,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       },
     })
   } catch (e) {
+    if (rest.signal?.aborted) throw e
     throw new ApiError(0, 'NETWORK_ERROR', '无法连接后端服务，请确认 FastAPI 已启动', 'local', String(e))
   }
 
-  const data = await response.json().catch(() => ({}))
-
   if (!response.ok) {
+    const data = await response.json().catch(() => ({}))
     if (response.status === 401 && !anonymous) {
       // 令牌失效：清掉本地登录态，让路由守卫把用户送回登录页
       localStorage.removeItem(TOKEN_KEY)
@@ -83,7 +83,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       error.details,
     )
   }
-  return data as T
+  return response
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await requestResponse(path, options)
+  return response.status === 204 ? (undefined as T) : response.json()
 }
 
 export function post<T>(path: string, body: unknown): Promise<T> {

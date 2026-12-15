@@ -1,6 +1,6 @@
 /** 按业务模块分组的 API 调用，页面只依赖这里，不直接写 fetch。 */
 
-import { del, get, patch, post, postForm, put, request } from './client'
+import { del, get, patch, post, postForm, put, request, requestResponse } from './client'
 import type {
   SessionSummary, ChatResult, ChunkItem, ChunkStats, DocumentItem, DocumentStats, FailureStats, JobItem, JobStats, EvalRunItem, EvalRunDetail, EvalCase, EvalSetDetail,
   DocumentUploadResponse, EvaluationSetItem, FeedbackDetail, FeedbackStats, FeedbackUpdate, ConnectorItem, SyncRunItem, SyncStats,
@@ -27,6 +27,11 @@ export const knowledgeApi = {
 }
 
 export const documentApi = {
+  source: async (id: string) => (await requestResponse(`/documents/${id}/source`)).blob(),
+  preview: (id: string) => get<ChunkItem[]>(`/documents/${id}/chunks`),
+  status: (id: string, status: string) => patch<DocumentItem>(`/documents/${id}`, { status }),
+  versions: (id: string) => get<DocumentItem[]>(`/documents/${id}/versions`),
+  uploadVersion: (id: string, form: FormData) => postForm<IngestJob>(`/documents/${id}/versions`, form),
   capabilities: () => get<UploadCapabilities>('/knowledge-bases/upload-capabilities'),
   retryJob: (jobId: string) => post<IngestJob>(`/jobs/${jobId}/retry`, {}),
   upload: (kbId: string, formData: FormData) =>

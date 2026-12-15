@@ -322,6 +322,22 @@ class Connector(TimestampMixin, Base):
     created_by: Mapped[Optional[str]] = mapped_column(String(64), comment="创建人")
 
 
+class UploadVersion(Base):
+    """单独记录上传版本关系，旧库中的独立文档无需回填。"""
+    __tablename__ = "upload_versions"
+    __table_args__ = (UniqueConstraint("series_id", "label"), TABLE_OPTIONS)
+    document_id: Mapped[str] = mapped_column(ForeignKey("documents.id"), primary_key=True)
+    series_id: Mapped[str] = mapped_column(String(64), index=True)
+    label: Mapped[str] = mapped_column(String(32))
+
+
+class UploadHead(Base):
+    __tablename__ = "upload_heads"
+    __table_args__ = TABLE_OPTIONS
+    series_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    target_id: Mapped[str] = mapped_column(String(64))
+
+
 class ConnectorSource(Base):
     """每个库内来源路径，记录最近一次同步选中的版本；旧版可继续服务到发布成功。"""
 
