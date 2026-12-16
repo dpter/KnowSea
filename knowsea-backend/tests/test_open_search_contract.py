@@ -1,4 +1,4 @@
-"""K02.1 离线契约；K04.3 可对真实 HTTP 响应复用 response_validators[status]。"""
+"""单域开放契约，本地 HTTP 集成复用 response_validators[status]。"""
 
 from pathlib import Path
 from unittest import TestCase
@@ -41,13 +41,17 @@ class OpenSearchContractTests(TestCase):
             status: root.evolve(schema=body['schema']) for status, body in cls.responses.items()
         }
 
-    def test_openapi_has_only_authenticated_post(self):
+    def test_openapi_has_four_authenticated_operations(self):
         validate(self.spec)
-        self.assertEqual(set(self.spec['paths']), {PATH})
+        self.assertEqual(set(self.spec['paths']), {PATH, '/open/v1/answers', '/open/v1/evidence/{ref}', '/open/v1/feedback'})
+        for path, operations in self.spec['paths'].items():
+            method = 'get' if 'evidence' in path else 'post'
+            self.assertEqual(set(operations), {method})
+            self.assertEqual(operations[method]['security'], [{'delegatedIdentity': []}])
         self.assertEqual(set(self.spec['paths'][PATH]), {'post'})
         self.assertEqual(self.operation['security'], [{'delegatedIdentity': []}])
         self.assertTrue(self.operation['requestBody']['required'])
-        self.assertFalse(self.operation.get('parameters'))
+        self.assertEqual(self.operation['parameters'], [{'$ref': '#/components/parameters/Idempotency'}])
         self.assertEqual(set(self.responses), set(SCENARIOS))
 
     def test_examples_match_their_schemas_and_http_status(self):

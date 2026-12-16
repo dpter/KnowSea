@@ -5,6 +5,7 @@ const TOKEN_KEY = 'knowsea_token'
 const USER_KEY = 'knowsea_user'
 
 interface Rights {
+  platform?: boolean
   permissions: string[]
   roles: string[]
   resources: Record<string, string[]>
@@ -63,7 +64,7 @@ export const auth = {
       Rights & { username: string; role: string; kb_ids: string[]; security_levels: string[] }
     >('/auth/me')
     if (!state.token) return
-    state.user = { ...state.user, ...user, kbIds: user.kb_ids, securityLevels: user.security_levels }
+    state.user = { ...state.user, ...user, platform: user.platform, kbIds: user.kb_ids, securityLevels: user.security_levels }
     localStorage.setItem(USER_KEY, JSON.stringify(state.user))
   },
 
@@ -80,6 +81,7 @@ export const auth = {
       roles: result.roles,
       resources: result.resources,
       username: result.username,
+      platform: result.platform,
       displayName: result.display_name,
       role: result.role,
       kbIds: result.kb_ids || [],

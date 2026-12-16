@@ -207,7 +207,12 @@ class Settings(BaseSettings):
     connector_allowed_roots: str = ""
 
     # ---- 鉴权与权限 ----
-    # 关闭后所有接口匿名可访问，仅用于本地调试
+    # 平台管理随鉴权服务启用；开放接口和对外问答分别显式授权。
+    platform_enabled: bool = True
+    platform_open: bool = False
+    platform_answers: bool = False
+    platform_quality_demo: bool = False
+    # 关闭鉴权仅用于本地调试，此时不提供平台管理。
     auth_enabled: bool = True
     bootstrap_admin_password: SecretStr | None = None
     auth_token_secret: str = ""

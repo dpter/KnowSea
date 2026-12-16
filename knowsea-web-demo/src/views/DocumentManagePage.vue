@@ -21,7 +21,7 @@ const fileInput = ref<HTMLInputElement>()
 const activeVersion = computed(() => versions.value.find(v => v.status === 'ready'))
 const versionPending = computed(() => versions.value.some(v => v.status === 'reprocessing'))
 const statusLabels: Record<string, string> = {
-  ready: '已生效', inactive: '已停用', reprocessing: '处理中', failed: '处理失败',
+  review: '待审核', rejected: '已驳回', superseded: '已作废', ready: '已生效', inactive: '已停用', reprocessing: '处理中', failed: '处理失败',
   uploaded: '已上传', expired: '已过期', parsed: '已解析',
 }
 let versionSeq = 0
@@ -53,7 +53,7 @@ async function uploadVersion() {
   uploading.value = true
   try {
     await documentApi.uploadVersion(doc.id, data)
-    ElMessage.success('新版已提交处理，索引成功后自动替换旧版')
+    ElMessage.success(doc.requires_review ? '新版已提交，审核通过后才生效' : '新版已提交处理，索引成功后自动替换旧版')
     if (fileInput.value) fileInput.value.value = ''
     if (versionOpen.value) await showVersions(doc)
     await load()
@@ -176,6 +176,7 @@ async function savePolicy(){
         <KnowledgeSelect v-model="filters.kb_id" clearable placeholder="全部知识库" style="width: 190px" @change="search" />
         <el-select v-model="filters.status" clearable placeholder="全部状态" style="width: 150px" @change="search">
           <el-option label="已生效" value="ready" />
+          <el-option label="待审核" value="review" />
           <el-option label="上传中" value="uploaded" />
           <el-option label="解析中" value="parsed" />
           <el-option label="已停用" value="inactive" />
@@ -237,9 +238,10 @@ async function savePolicy(){
             <el-button link type="primary" @click="preview?.open(row.id, row.title)">预览</el-button>
             <el-button link type="primary" @click="preview?.download(row.id, row.title)">下载</el-button>
             <el-button link type="primary" @click="showVersions(row)">版本</el-button>
-            <el-button v-if="row.status === 'ready' && auth.can('edit', row.kb_id)" link @click="changeStatus(row, 'inactive')">停用</el-button>
-            <el-button v-if="row.status === 'inactive' && auth.can('manage', row.kb_id)" link @click="changeStatus(row, 'ready')">启用</el-button>
-            <el-button v-if="auth.can('manage', row.kb_id)" link type="danger" @click="changeStatus(row, 'deleted')">删除</el-button>
+            <el-button v-if="!row.requires_review && row.status === 'ready' && auth.can('edit', row.kb_id)" link @click="changeStatus(row, 'inactive')">停用</el-button>
+            <el-button v-if="!row.requires_review && row.status === 'inactive' && auth.can('manage', row.kb_id)" link @click="changeStatus(row, 'ready')">启用</el-button>
+            <router-link v-if="row.requires_review && auth.can('manage', row.kb_id)" to="/overview/workbench/review">修订审核</router-link>
+            <el-button v-if="!row.requires_review && auth.can('manage', row.kb_id)" link type="danger" @click="changeStatus(row, 'deleted')">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -256,13 +258,13 @@ async function savePolicy(){
           <el-table-column label="状态" width="100"><template #default="{ row }">{{ statusLabels[row.status] || row.status }}</template></el-table-column>
           <el-table-column label="操作" width="170"><template #default="{ row }">
             <el-button link type="primary" @click="preview?.download(row.id, row.title)">下载</el-button>
-            <el-button v-if="row.status === 'inactive' && row.source_type === 'upload' && auth.can('manage',row.kb_id)" link type="primary" :disabled="versionPending" @click="changeStatus(row, 'ready')">恢复此版</el-button>
+            <el-button v-if="!row.requires_review && row.status === 'inactive' && row.source_type === 'upload' && auth.can('manage',row.kb_id)" link type="primary" :disabled="versionPending" @click="changeStatus(row, 'ready')">恢复此版</el-button>
           </template></el-table-column>
         </el-table>
         <p v-if="versionDoc?.source_type === 'connector'">连接器文档请在来源目录更新后重新同步。</p>
         <p v-else-if="versionPending">新版正在处理，完成后请刷新。处理失败不会替换原生效版本。</p>
         <template v-else-if="activeVersion && auth.can('manage', activeVersion.kb_id) && auth.can('edit', activeVersion.kb_id)">
-          <p>新版继承当前版本的密级、访问名单和有效期，入库成功后自动切换。</p>
+          <p>新版继承当前版本的密级、访问名单和有效期，{{ activeVersion.requires_review ? '审核发布后生效' : '入库成功后自动切换' }}。</p>
           <div class="filters">
             <el-input v-model="versionLabel" maxlength="32" placeholder="新版本号，如 V2.0" style="width: 175px" />
             <input ref="fileInput" type="file" aria-label="选择新版文件" @change="pickVersion" />

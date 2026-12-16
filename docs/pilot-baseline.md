@@ -10,14 +10,14 @@ K01.3 由业务负责人和接入方共同填写。右列未确认前，左列�
 
 | 要确认的事项 | 可立即使用的本地样例 | 真实试点记录 |
 | --- | --- | --- |
-| 使用者、系统、任务 | 普通员工；工作台与拟接入的 OA；在报销页查住宿上限 | 待定：应用名称、负责人、第一项业务任务 |
-| 知识域与权威来源 | `travel`，单库；虚构《培训差旅办法》及其版本 | 待定：域编码、来源、审批人、版本生效口径 |
-| 知识允许的用途 | 查制度，不判定单据是否应付款，不替代审批 | 待定：人员、数据分类、能否向外部模型发送、留存期限 |
-| 身份与授权 | 本地测试用户分别负责发布和阅读；尚无外部委托 | 待定：应用所有者、员工身份来源、授权审批与停用流程 |
-| 资料更新 | 手工发布 V1 和 V2，再撤回 V2 | 待定：同步方式、撤回时限、冲突与源端失联的处理人 |
+| 使用者、系统、任务 | 质检员；工作台与独立 `qms` 页面核对来料抽检数量 | 待定：应用名称、负责人、第一项业务任务 |
+| 知识域与权威来源 | `quality`，单库；虚构《来料检验规程》V1/V2，管理员审核 | 待定：域编码、来源、审批人、版本生效口径 |
+| 知识允许的用途 | 当前条款检索、问答、证据与反馈；不查历史，不作放行、审批或写回 | 待定：人员、数据分类、能否向外部模型发送、留存期限 |
+| 身份与授权 | 管理员、可读、仅问答、无权三类员工；本地短时委托替身 | 待定：应用所有者、员工身份来源、授权审批与停用流程 |
+| 资料更新 | 上传、审核 8 件 → 12 件 → 撤回无结果；重建、编辑也需审批 | 待定：同步方式、撤回时限、冲突与源端失联的处理人 |
 | 业务与技术验收 | 先以本页拟议门槛讨论 | 待定：盲测保管人、试用人员、负载与费用上限、签字人、T0 |
 
-若首域改为工单与售后手册，保留“发布、替换、撤回、委托、证据”的用例结构，替换术语和答案判据，重新冻结验收样本与基线。
+首个示范场景已选择制造业。该选择不等于企业授权；差旅样例作为普通库基线保留，不得混入正式盲测。
 
 ## 工程基线
 
@@ -32,6 +32,19 @@ K01.3 由业务负责人和接入方共同填写。右列未确认前，左列�
 | K02.1 契约草案 | OpenAPI 3.1 规范校验 + JSON Schema 2020-12 样例与反例校验 | 7/7 通过，含 9 种响应；该阶段后端全量 239/239 | 无新路由，不代表身份联调或访问控制已实现 |
 | K08.1 后端 | 评测任务专项、差旅问答、后端全量 | 专项 13/13、差旅问答 1/1；全量 242/242（含上述专项） | 临时 SQLite、开发样例及模型替身，不评估真实模型效果 |
 | K08.1 前端 | `npm test`、`npm run build`（含 `vue-tsc --noEmit`） | 25/25 通过、类型检查与构建通过；EChart 包 519.82 kB，有体积提示 | 组件逻辑测试，不是浏览器与真实业务端联调 |
+
+### 制造业试点工程复测
+
+2026-12-16，代码起点 `7d47e69`，临时 SQLite，keyword、受控条款；[运行与退出方法](quality-pilot.md)。**不是业务验收**，没有连接生产服务或训练垂直模型。
+
+| 范围 | 开发证据 | 结论与边界 |
+| --- | --- | --- |
+| M0 基线与决策 | [判分脚本](../knowsea-backend/scripts/pilot_gate.py)及[3 项测试](../knowsea-backend/tests/test_pilot_gate.py) | 验证冻结摘要、资料系列隔离、缺测和三种建议；未导入真实盲测集。 |
+| M1 迁移与授权 | [试点集成测试](../knowsea-backend/tests/test_platform_pilot.py)和[契约测试](../knowsea-backend/tests/test_open_search_contract.py) | 空库、合成旧表、重复迁移、失败回滚；4 个开放操作、9 种检索示例、4 并发同键只记一次。没有做现网迁移。 |
+| M2 双端 | 同一测试文件 `test_permission_matrix_40_per_entry` 和 `test_publication_matrix_20_per_entry` | 每端权限 40/40（5 种策略 × 4 种资料条件 × 2 操作），发布 20/20（同一系列的 20 个状态检查点）。均为开发场景，非独立的验收题。另测同文档修订、历史遮蔽、流式问答、单位、日期、冲突、过期与仅问答。 |
+| M3 业务端 | [双端脚本](../knowsea-backend/scripts/quality_pilot.py) `--check` 和本机 Chrome 无头浏览器 | 通过：三类员工查依据、提问、回看、申请复核或预期拒绝；管理员打开应用目录、台账、修订快照。浏览器使用临时服务和构建产物，不是企业接入计时。 |
+| M3 故障恢复 | `test_recovery_drill`、`test_failed_rebuild_and_out_of_order_review`、`test_failures_and_conflicts`、`test_contract_limits_and_pause` | 过期租约重排、重建失败保留旧版、问答处理器异常返回 503、应用停用、SQLite 备份及恢复。末次全量中的中断→重入库→撤回→恢复合计 0.218 秒，核验的撤回记录缺失 0。未测真实模型、远程索引、原件恢复与灾备 SLA。 |
+| 全量回归 | `unittest discover -s tests`；`npm test`；`npm run build` | 后端 **258/258**（含 13 项试点、3 项判分），前端 **28/28**；类型检查、生产构建通过。EChart 519.82 kB 有体积提示。 |
 
 ### 差旅制度开发用例
 
@@ -71,6 +84,14 @@ K01.3 由业务负责人和接入方共同填写。右列未确认前，左列�
 
 **回退**：K02.1 只涉及契约、测试及测试依赖；移除该组增量不影响现有服务。K08.1 可先回退[工作台视图](../knowsea-web-demo/src/views/EvaluationCenterPage.vue)与[类型](../knowsea-web-demo/src/api/types.ts)，再回退[评测统计](../knowsea-backend/app/services/evaluation.py)与配套测试。新字段只在原有 JSON 快照和明细中，保留历史记录，不需要改表或删除数据。
 
+## 平台化复测
+
+2026-12-16，隔离环境验证，未操作现有业务库。原有基线记录保留。
+
+- 后端 265/265，含[普通部署回归](../knowsea-backend/tests/test_platform_standard.py)：默认开关、旧域升级、已有账号与文档授权保留、重复建表、关闭保护、管理权限、向量写入失败、生成期间撤回。临时质检示例 `--check` 通过。
+- 前端 30/30，类型检查和生产构建通过。Chrome 分别验证正常模式及制造业模式，覆盖八中心、菜单检索、助手切换、旧链接、普通员工不可访问平台管理；普通模式完成 RAG 空库绑定。[正常模式截图](images/platform-overview.png)使用临时 SQLite 和 keyword。
+- 隔离 MySQL 8.0 + keyword，以及 MySQL 8.0 + Milvus 2.6.23：先在未启用平台的临时库写入文档，再执行两次 `init_db()`；创建域与应用授权，上传、审核、编辑，释放连接池并重新初始化，复查旧文档指针、授权和待审状态，发布新版、问答、撤回。Milvus 使用固定测试向量，检查 dense 和 sparse 两路真实命中。此项为独立集成演练，不包含在上述单测数量内；不是模型效果、生产负载或灾备验收。PostgreSQL 仅检查启用判定，未做实库联调。
+
 ## 复测命令
 
 在仓库根目录打开一次性 PowerShell 窗口，使用已装运行依赖的后端环境与前端 `node_modules`。首次运行或测试依赖变更时，另装[测试依赖](../knowsea-backend/requirements-test.txt)（不加入生产依赖）。下列环境变量只设置在当前窗口；完成后关闭窗口，不用它启动业务服务。测试会有故障演练日志，以最后的用例数、`OK` 和退出码为准。与真实服务联调需另用获批的隔离环境。
@@ -91,11 +112,20 @@ $env:MINIO_ENDPOINT = ''
 $env:OPENAI_API_KEY = ''
 $env:LLM_API_KEY = ''
 $env:MINERU_API_TOKEN = ''
+$env:APP_ENV = 'test'
+$env:PLATFORM_ENABLED = 'true'
+$env:PLATFORM_QUALITY_DEMO = 'false'
+$env:PLATFORM_OPEN = 'false'
+$env:PLATFORM_ANSWERS = 'false'
 $env:AUTH_ENABLED = 'true'
 $env:AUTH_TOKEN_SECRET = 'test-only'
 
 Push-Location knowsea-backend
 try {
+    .\knowsea\Scripts\python.exe scripts\quality_pilot.py --check
+    if ($LASTEXITCODE -ne 0) { throw '制造业双端冒烟未通过' }
+    .\knowsea\Scripts\python.exe -m unittest discover -s tests -p test_platform_pilot.py -v
+    if ($LASTEXITCODE -ne 0) { throw '试点集成测试未通过' }
     .\knowsea\Scripts\python.exe -m unittest discover -s tests -p test_open_search_contract.py -v
     if ($LASTEXITCODE -ne 0) { throw '检索契约未通过' }
     .\knowsea\Scripts\python.exe -m unittest discover -s tests -p test_evaluation_jobs.py -v

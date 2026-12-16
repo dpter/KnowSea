@@ -92,8 +92,13 @@ def get_db():
 
 def init_db() -> None:
     """建库 + 建表（练手阶段用 create_all；正式项目建议用 Alembic 迁移）。"""
-    ensure_database()
     from app.db import models  # noqa: F401  确保模型注册到 Base.metadata
-    Base.metadata.create_all(bind=engine)
+    from app.db.platform import TABLES
+    from app.db.platform_schema import platform_enabled, preflight, upgrade_platform
+    ensure_database()
+    preflight(engine)
+    Base.metadata.create_all(bind=engine, tables=[t for t in Base.metadata.sorted_tables if t not in TABLES])
     from app.db.ingest_schema import upgrade_ingest_schema
     upgrade_ingest_schema(engine)
+    if platform_enabled():
+        upgrade_platform(engine)

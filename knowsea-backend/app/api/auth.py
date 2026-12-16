@@ -22,13 +22,15 @@ class LoginRequest(BaseModel):
 
 
 class Rights(BaseModel):
+    platform: bool = False
     permissions: list[str]
     roles: list[str]
     resources: dict[str, list[str]]
 
 
 def rights(scope):
-    return dict(
+    from app.db.platform_schema import platform_enabled
+    return dict(platform=platform_enabled() and 'revision' in scope.extra,
         permissions=scope.extra.get("permissions", ["*"] if scope.is_admin else ["ask", "read"]),
         roles=scope.extra.get("roles", [scope.role]),
         resources={k: [a for a in MINIMUM if can(scope, a, k)] for k in scope.kb_ids or []},

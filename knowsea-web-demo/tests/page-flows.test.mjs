@@ -6,7 +6,7 @@ import * as vue from 'vue'
 import ts from 'typescript'
 
 // 用 Vue 自己的编译器和响应式状态执行页面 setup；不挂载 DOM，也不连接后台。
-function setupPage(t, name, api, props = {}, folder = 'views', allowed = () => true) {
+function setupPage(t, name, api, props = {}, folder = 'views', allowed = () => true, user = vue.ref(null)) {
   const filename = `${name}.vue`
   const source = readFileSync(new URL(`../src/${folder}/${filename}`, import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename })
@@ -19,9 +19,9 @@ function setupPage(t, name, api, props = {}, folder = 'views', allowed = () => t
     },
     '@/components/KnowledgeSelect.vue': {}, '@/components/AnswerMarkdown.vue': {}, '@/components/DocumentPreview.vue': {},
     'vue-router': { useRoute: () => ({ query: {} }) },
-    '@/api': api, '@/data/menu': {}, '@/api/client': {}, '@/api/urls': { imgUrl: path => `preview:${path}` },
+    '@/api': api, '@/data/menu': {}, '@/stores/navigation': { allowed }, '@/api/client': api, '@/api/urls': { imgUrl: path => `preview:${path}` },
     '@/api/access': {}, '@/data/pages/shared': { col: () => ({}) },
-    '@/stores/auth': { auth: { user: vue.ref(null), isAdmin: vue.ref(true), hasResource: allowed, can: allowed } },
+    '@/stores/auth': { auth: { user, isAdmin: vue.ref(true), hasResource: allowed, can: allowed } },
     '@/composables/useEvaluationRuns': {
       useEvaluationRuns: () => ({ runs: vue.ref([]), refresh: async () => {}, track() {} }),
     },
@@ -272,12 +272,31 @@ test('知识库选择器分页保留已选项，重复请求合并，旧搜索�
 test('菜单与默认入口区分问答、阅读、复核和系统管理；系统身份不代替知识授权', () => {
   const read = name => readFileSync(new URL(`../src/${name}.ts`, import.meta.url), 'utf8')
   const menu = runModule(read('data/menu'), { '@element-plus/icons-vue': {} })
-  function navigation(permissions, resources, admin = false) {
+  function navigation(permissions, resources, admin = false, platform = false) {
     return runModule(read('stores/navigation'), {
-      './auth': { auth: { isAdmin: vue.ref(admin) }, can: p => permissions.includes(p), hasResource: p => resources.includes(p) },
+      './auth': { auth: { isAdmin: vue.ref(admin), user: vue.ref({platform}) }, can: p => permissions.includes(p), hasResource: p => resources.includes(p) },
       '@/data/menu': menu,
     })
   }
+  assert.deepEqual(menu.menuGroups.map(g => g.title), ['平台总览', '数据接入中心', '知识资产中心',
+    '知识治理中心', 'AI 能力中心', '应用服务中心', '评测运营中心', '安全管理中心'])
+  assert.equal(new Set(menu.flatRoutes.map(r => r.path)).size, menu.flatRoutes.length)
+  const platformMenu = (nav, kw = '', assistant = false) => nav.visibleMenu(kw, assistant)
+    .flatMap(g => g.pages.filter(p => p.view.startsWith('platform')).map(p => p.title))
+  const disabled = navigation(['overview'], ['manage'], true)
+  assert.deepEqual(platformMenu(disabled), [])
+  const platform = navigation(['overview', 'ask'], ['manage'], true, true)
+  assert.equal(platform.landing(), menu.platformPath)
+  assert.deepEqual(platformMenu(platform), ['平台概览', '知识域管理', '修订审核', '应用与授权', '调用台账', '平台环境'])
+  assert.deepEqual(platformMenu(platform, '知识治理中心'), ['修订审核'])
+  assert.deepEqual(platformMenu(platform, '应用与授权'), ['应用与授权'])
+  assert.deepEqual(platformMenu(platform, '', true), [])
+  assert.deepEqual(platform.visibleMenu('', true).flatMap(g => g.pages.map(p => p.title)), ['对话工作台', '会话记录'])
+  assert.equal(platform.allowed('/model/guard/response'), false)
+  assert.equal(navigation([], [], true, true).allowed('/overview/workbench/review'), false)
+  assert.deepEqual(platformMenu(navigation([], ['manage'], false, true)), ['修订审核'])
+  assert.deepEqual(platformMenu(navigation([], ['manage'])), [])
+  assert.deepEqual(platformMenu(navigation([], ['read'], false, true)), [])
   const ask = navigation(['ask'], ['ask'])
   assert.equal(ask.landing(), '/scene/chat/workbench')
   assert.deepEqual(menu.flatRoutes.filter(r => ask.allowed(r.path)).map(r => r.path), ['/scene/chat/workbench', '/scene/chat/history'])
@@ -576,4 +595,81 @@ test('向量库重试携带失败记录，轮询结束后刷新当前集合', as
   running = false
   await page.load(true)
   assert.equal(page.data.value.active, 'v2')
+})
+
+test('应用授权：只回填当前应用与域的操作，清空授权提交空数组', async t => {
+  const puts = []
+  const request = async (url, options) => {
+    if (options) puts.push([url, JSON.parse(options.body)])
+    return { domains: [{code:'quality', answer_mode:'clauses'}, {code:'manual', answer_mode:'rag'}], grants: [{app:'qms', domain:'quality', operation:'answers', valid_to:'2030-01-01'},
+      {app:'other', domain:'quality', operation:'search', valid_to:'2030-01-01'}] }
+  }
+  const page = setupPage(t, 'PlatformApps', { request })
+  await page.load()
+  Object.assign(page.grant, {app:'qms', domain:'quality'})
+  await vue.nextTick()
+  assert.deepEqual(page.grant.operations, ['answers'])
+  assert.equal(page.canAnswer.value, true)
+  page.grant.operations = []
+  await page.save('grants', page.grant)
+  page.grant.domain = 'manual'
+  await vue.nextTick()
+  assert.equal(page.canAnswer.value, false)
+  assert.deepEqual(page.grant.operations, [])
+  assert.deepEqual(puts, [['/platform/grants', {app:'qms',domain:'quality',operations:[],valid_to:'2030-01-01'}]])
+})
+
+test('修订审核：提交原因与修订 ID，完成后清空旧快照', async t => {
+  const writes = []
+  const page = setupPage(t, 'PlatformReview', { request: async (url, options) => {
+    if (options) writes.push([url, JSON.parse(options.body)])
+    return []
+  } })
+  page.selected.value = { id:'rev-1', version:'V1', title:'检验' }
+  await page.decide('withdraw')
+  assert.deepEqual(writes, [['/platform/revisions/rev-1', {action:'withdraw',reason:'应为 500 元'}]])
+  assert.equal(page.selected.value, undefined)
+})
+
+test('台账：请求号过滤，未知成本覆盖率和零覆盖率分开显示', async t => {
+  let sent
+  const page = setupPage(t, 'PlatformUsage', { request: async (_, o) => { sent = o.query; return {} } })
+  page.filters.request_id = 'req-12345678'
+  await page.load()
+  assert.equal(sent.request_id, 'req-12345678')
+  assert.equal(page.pct(null), '未测')
+  assert.equal(page.pct(0), '0.0%')
+})
+
+test('平台概览：只读取汇总状态，失败后不显示过期数字', async t => {
+  const requests = []
+  const page = setupPage(t, 'PlatformOverview', { request: async url => {
+    requests.push(url)
+    if (requests.length > 1) throw new Error('状态读取失败')
+    return { applications: 2, domains: 0, pending: 3, calls: 8, open: false, answers: false }
+  } }, {}, 'views', path => !path.endsWith('/review'))
+  await page.load()
+  assert.deepEqual(requests, ['/platform/status'])
+  assert.deepEqual(page.metrics.value.map(m => m.value), [0, 3, 2, 8])
+  assert.equal(page.actions.value.some(item => item.title === '修订审核'), false)
+  await page.load()
+  assert.equal(page.error.value, '状态读取失败')
+  assert.deepEqual(page.metrics.value, [])
+})
+
+test('知识域绑定默认使用通用 RAG；暂停不改变模式，已绑定库不可复用', async t => {
+  const writes = []
+  const page = setupPage(t, 'PlatformDomains', { request: async (url, options) => {
+    assert.equal(url, '/platform/domains')
+    if (options) writes.push(JSON.parse(options.body))
+    return [{ code: 'manual', kb_id: 'kb', active: true, answer_mode: 'rag' }]
+  } })
+  Object.assign(page.binding, { code: 'Manual', kb_id: 'kb' })
+  assert.equal(page.valid.value, false)
+  page.binding.code = 'manual'
+  await page.save()
+  Object.assign(page.binding, { code: 'other', kb_id: 'kb' })
+  assert.equal(page.valid.value, false)
+  await page.save(page.domains.value[0])
+  assert.deepEqual(writes, [{code:'manual', kb_id:'kb', answer_mode:'rag'}, {code:'manual', kb_id:'kb', active:false}])
 })

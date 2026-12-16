@@ -16,6 +16,7 @@ export default defineConfig({
     // 开发环境把 /api 与 /health 转发到 FastAPI，前端用相对路径请求即可，
     // 不会产生跨域问题（生产环境改由 Nginx 等网关做同样的事）。
     proxy: {
+      '/open': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,

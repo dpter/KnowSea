@@ -6,11 +6,11 @@ import {
   Fold, Expand, FullScreen, ArrowDown, SwitchButton,
   UserFilled, HomeFilled, Close
 } from '@element-plus/icons-vue'
-import { menuGroups, iconMap } from '@/data/menu'
+import { type FlatRoute, iconMap } from '@/data/menu'
 import { auth } from '@/stores/auth'
 import { checkBackend } from '@/api/client'
 
-import { landing, allowed } from '@/stores/navigation'
+import { landing, allowed, visibleMenu } from '@/stores/navigation'
 const homePath = computed(landing)
 const assistant = ref(false)
 const route = useRoute()
@@ -38,30 +38,12 @@ onBeforeUnmount(() => {
 interface Tab { path: string; title: string }
 const tabs = ref<Tab[]>([])
 
-const filteredGroups = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
+const filteredGroups = computed(() => visibleMenu(keyword.value, assistant.value))
 
-  return menuGroups.map(g => ({
-    ...g,
-    children: g.children.map(sub => ({ ...sub, pages: sub.pages.filter(p =>
-      (!assistant.value || sub.id === 'chat') && allowed(`/${g.id}/${sub.id}/${p.id}`))
-    })).filter(sub => sub.pages.length && (
-      sub.title.toLowerCase().includes(kw) || sub.pages.some(p => p.title.toLowerCase().includes(kw))
-    )),
-  })).filter(g => g.children.length)
-})
+const currentFlat = computed(() => route.meta.flat as FlatRoute)
 
-const currentFlat = computed(() => route.meta.flat as any)
-
-const defaultOpeneds = computed(() => {
-  const keys: string[] = []
-  const currentGroup = menuGroups.find(g => g.id === route.path.split('/')[1])
-  menuGroups.forEach(g => {
-    const subs = g === currentGroup ? g.children : g.children.slice(0, 1)
-    subs.forEach(s => keys.push(`${g.id}-${s.id}`))
-  })
-  return keys
-})
+const defaultOpeneds = computed(() => keyword.value.trim()
+  ? filteredGroups.value.map(group => group.id) : [currentFlat.value.groupId])
 
 watch(() => route.path, (path) => {
   if (path === '/login' || !route.meta.title) return
@@ -74,6 +56,7 @@ watch(() => route.path, (path) => {
 }, { immediate: true })
 
 function go(path: string) {
+  keyword.value = ''
   router.push(path)
 }
 
@@ -116,7 +99,7 @@ function onCommand(cmd: string) {
         <div class="logo-mark">知</div>
         <div v-if="!collapsed" class="logo-info">
           <div class="logo-name">知海 <em>KnowSea</em></div>
-          <div class="logo-sub">企业级 RAG 知识库平台</div>
+          <div class="logo-sub">企业级 AI 知识底座</div>
         </div>
       </div>
 
@@ -127,25 +110,18 @@ function onCommand(cmd: string) {
       </div>
 
       <div class="nav-scroll">
-        <el-menu :default-active="route.path" :default-openeds="defaultOpeneds" :collapse="collapsed"
-          :unique-opened="false" class="side-menu" background-color="transparent" text-color="#aebdd4" active-text-color="#ffffff">
-          <template v-for="group in filteredGroups" :key="group.id">
-            <div v-if="!collapsed" class="nav-group-label">
-              <span class="nav-letter">{{ group.letter }}</span>{{ group.title }}
-            </div>
-            <template v-for="sub in group.children" :key="sub.id">
-              <el-sub-menu :index="`${group.id}-${sub.id}`">
-                <template #title>
-                  <el-icon><component :is="iconMap[sub.icon]" /></el-icon>
-                  <span>{{ sub.title }}</span>
-                </template>
-                <el-menu-item v-for="p in sub.pages" :key="p.id" :index="`/${group.id}/${sub.id}/${p.id}`"
-                  @click="go(`/${group.id}/${sub.id}/${p.id}`)">
-                  {{ p.title }}
-                </el-menu-item>
-              </el-sub-menu>
+        <el-menu :key="`${assistant}-${collapsed}-${keyword.trim()}`" :default-active="route.path"
+          :default-openeds="defaultOpeneds" :collapse="collapsed" :unique-opened="!keyword.trim()"
+          class="side-menu" background-color="transparent" text-color="#aebdd4" active-text-color="#ffffff">
+          <el-sub-menu v-for="group in filteredGroups" :key="group.id" :index="group.id">
+            <template #title>
+              <el-icon><component :is="iconMap[group.icon]" /></el-icon>
+              <span>{{ group.title }}</span>
             </template>
-          </template>
+            <el-menu-item v-for="page in group.pages" :key="page.path" :index="page.path" @click="go(page.path)">
+              {{ page.title }}
+            </el-menu-item>
+          </el-sub-menu>
         </el-menu>
         <div v-if="!filteredGroups.length" class="nav-empty">没有匹配的菜单</div>
       </div>
@@ -164,7 +140,6 @@ function onCommand(cmd: string) {
           <el-breadcrumb separator="/" class="breadcrumb">
             <el-breadcrumb-item :to="{ path: homePath }"><el-icon><component :is="HomeFilled" /></el-icon></el-breadcrumb-item>
             <el-breadcrumb-item>{{ currentFlat?.letter }} · {{ currentFlat?.groupTitle }}</el-breadcrumb-item>
-            <el-breadcrumb-item>{{ currentFlat?.subTitle }}</el-breadcrumb-item>
             <el-breadcrumb-item>{{ currentFlat?.title }}</el-breadcrumb-item>
           </el-breadcrumb>
         </div>
@@ -176,7 +151,7 @@ function onCommand(cmd: string) {
             <el-icon class="header-icon" @click="toggleFullscreen"><component :is="FullScreen" /></el-icon>
           </el-tooltip>
           <el-button v-if="auth.can('ask') && homePath !== '/scene/chat/workbench'" text
-            @click="assistant = !assistant; go(assistant ? '/scene/chat/workbench' : homePath)">
+            @click="keyword = ''; assistant = !assistant; go(assistant ? '/scene/chat/workbench' : homePath)">
             {{ assistant ? '管理工作台' : '知识助手' }}
           </el-button>
           <el-dropdown @command="onCommand" trigger="click">

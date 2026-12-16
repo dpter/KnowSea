@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 from uuid import uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 
 from app.core.auth import AccessScope
 from app.core.config import settings
@@ -117,10 +117,15 @@ def _verify(client, name, dimension, total, probe):
 
 
 def _build(sessions, run, revision):
-    # 下线版本也能回滚；未发布的暂存批次由发布时的 revision 核对保护。
+    # 待审版本也可能在切换后发布，必须进入影子集合；SQL 发布谓词仍禁止提前召回。
+    from app.db.platform import Revision
+    from app.db.platform_schema import platform_enabled
+    included = and_(Document.status.in_(['ready', 'inactive']),
+                    Chunk.ingest_revision.is_not_distinct_from(Document.active_revision))
+    if platform_enabled():
+        included = or_(included, Chunk.ingest_revision.in_(select(Revision.id).filter_by(status='pending')))
     source = select(Chunk.id, Chunk.kb_id, Chunk.search_text, Chunk.content).join(Document).where(
-        Document.status.in_(['ready', 'inactive']), Chunk.kb_id == Document.kb_id,
-        Chunk.ingest_revision.is_not_distinct_from(Document.active_revision))
+        Chunk.kb_id == Document.kb_id, included)
     with sessions.begin() as db:
         binding = profiles.lock_binding(db)
         _authorize(db, run, binding)

@@ -16,12 +16,14 @@ from app.api import (
     knowledge,
     models,
     monitoring,
+    platform,
     retrieval,
     vectors,
     workbench,
 )
 
 api_router = APIRouter()
+api_router.include_router(platform.router)
 api_router.include_router(auth.router)
 api_router.include_router(billing.router)
 api_router.include_router(vectors.router)

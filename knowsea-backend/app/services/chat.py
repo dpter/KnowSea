@@ -26,6 +26,7 @@ from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.core.injection import detect, sanitize
 from app.core.logging_utils import safe_str
 from app.core.utils import Timer, new_id
+from app.db.platform_schema import begin_write, lock_domain
 from app.db.models import (
     ChatMessage,
     ChatSession,
@@ -48,7 +49,7 @@ from app.schemas.chat import (
 from app.schemas.retrieval import RetrievedChunk, SearchRequest
 from app.services import access as acl
 from app.services.billing import record_answer
-from app.services import retrieval_config
+from app.services import clauses, retrieval_config
 from app.services.query_understanding import QueryPlan, understand
 from app.services.retrieval import retriever
 
@@ -308,8 +309,23 @@ def _current_access(db, access, docs):
 def chat_steps(db: Session, request: ChatRequest, access: AccessScope | None, *, streaming=True):
     with Timer() as timer:
         history = _load_history(db, request.session_id, access=access)
-        db.rollback()  # 只读阶段结束，查询理解不占用请求连接
-        plan: QueryPlan = understand(request.question, history)
+        controlled = clauses.controlled(db, request.knowledge_base_ids or (access.kb_ids if access else []))
+        if not controlled and history and access and access.extra.get('history_docs'):
+            history_kbs = set(db.scalars(select(Document.kb_id).where(Document.id.in_(access.extra['history_docs']))))
+            if clauses.managed_history(db, history_kbs):
+                history = []
+                access.extra.pop('history_docs', None)
+        db.rollback()  # 历史与域查询都已完成，查询理解不占用连接
+        if controlled:
+            if not request.knowledge_base_ids and access and len(access.kb_ids or []) == 1:
+                request = request.model_copy(update={'knowledge_base_ids': access.kb_ids})
+            if len(request.knowledge_base_ids) != 1:
+                raise BadRequestError('涉及条款核验时请单独选择一个知识库')
+            if access:
+                access.extra.pop('history_docs', None)
+            plan = QueryPlan(request.question, request.question, detail='受控条款')
+        else:
+            plan = understand(request.question, history)
 
         trace: list[TraceStep] = [
             TraceStep(stage="查询理解", detail=f"{plan.detail}：{plan.rewritten[:60]}", cost_ms=0),
@@ -341,6 +357,8 @@ def chat_steps(db: Session, request: ChatRequest, access: AccessScope | None, *,
         if kb_id:
             search_request = retrieval_config.apply_to_search(
                 retrieval_config.resolve(kb_id, db), search_request)
+        if controlled:
+            search_request = clauses.query(request.question, request.knowledge_base_ids, answering=True)
         search_result = retriever.search(db, search_request, access=access)
 
         chunks = search_result.chunks
@@ -361,7 +379,28 @@ def chat_steps(db: Session, request: ChatRequest, access: AccessScope | None, *,
                       detail=f"置信 {confidence:.3f}，阈值 {settings.min_confidence}", cost_ms=0),
         ])
 
-        if streaming:
+        managed = not controlled and clauses.managed_history(db, {c.kb_id for c in chunks})
+        if not controlled:
+            db.rollback()  # 域查询也会开启事务，生成阶段不得持有连接
+        if controlled:
+            begin_write(db)
+            if not lock_domain(db, kb_id):
+                raise ForbiddenError('知识域已变化')
+            fresh_scope = acl.resolve(db, db.get(User, access.user_id, populate_existing=True))
+            acl.require(fresh_scope, 'ask', kb_id)
+            finding = clauses.extract(db, fresh_scope, request.knowledge_base_ids, request.question, chunks)
+            refused = finding.outcome != 'answered'
+            cite = request.with_citations and acl.can(access, 'read', kb_id)
+            generation = Generation(finding.text if refused or not cite else finding.text + ' [1]', refused,
+                                    finding.outcome if refused else None, finding.cited, 'verified-clause')
+        elif managed:
+            # 受控域先完整生成，最后在保存前核对发布指针，不提前发送可能已撤回的片段。
+            generation = answer_from_chunks(request.question, chunks)
+            # 模型返回后与审批/撤回串行核对版本，再持久化消息。
+            begin_write(db)
+            for source_kb in sorted({c.kb_id for c in chunks}):
+                lock_domain(db, source_kb)
+        elif streaming:
             yield None
             def check_access(used):
                 try:
@@ -391,7 +430,7 @@ def chat_steps(db: Session, request: ChatRequest, access: AccessScope | None, *,
         used = generation.used
         answer = generation.answer
         citations = _parse_citations(answer, used) if request.with_citations else []
-        if request.with_citations and not citations and used and generation.model != "fallback-echo":
+        if not controlled and request.with_citations and not citations and used and generation.model != "fallback-echo":
             # 模型没标注编号时，退回按检索顺序给出引用，保证可溯源
             citations = [_citation(c) for c in used[:3]]
 
@@ -422,6 +461,7 @@ def _persist(
 ) -> ChatResponse:
     """会话与消息落库；用户身份取自认证态，不接受客户端传入。"""
     latency_ms = timer.elapsed_ms
+    evidence_chunks = retrieved
     docs = {c.document_id for c in retrieved}
     if access and 'tiers' in access.extra:
         fresh = _current_access(db, access, docs)
@@ -462,6 +502,7 @@ def _persist(
         refuse_reason=refuse_reason,
     ))
     if access and 'tiers' in access.extra:
+        clauses.bind_message(db, fresh, assistant_id, docs, evidence_chunks)
         db.add(MessageOrigin(message_id=assistant_id, user_id=access.user_id, document_ids=sorted(docs)))
         acl.event(db,access.user_id,'chat.answer',assistant_id,documents=sorted(docs))
     record_answer(db, assistant_id, access, model, token, breakdown)

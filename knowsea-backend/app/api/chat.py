@@ -221,7 +221,7 @@ def favorites(page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100),
     readable = acl.origins(db, scope, ids, 'read') if 'tiers' in scope.extra else ids
     items = [{"id": msg.id, "session_id": session.id, "title": session.title,
               "excerpt": msg.content[:120] if msg.id in visible and (msg.model != 'fallback-echo' or msg.id in readable)
-              else "知识访问权限已变化，该回答暂不可查看。"} for session, msg in rows]
+              else "知识访问权限已变化或原修订不可核验，该回答暂不可查看。"} for session, msg in rows]
     return {"items": items, "page": page, "size": size, "total": total}
 
 
@@ -242,7 +242,9 @@ def list_messages(
     readable = acl.origins(db,scope,ids,'read') if restricted else {}
     return [
         {
-            "id": m.id, "role": m.role, "content": ("知识访问权限已变化，该回答暂不可查看。" if restricted and m.role == 'assistant'
+            "id": m.id, "role": m.role,
+            "source_verifiable": m.id in visible if restricted and m.role == 'assistant' else None,
+            "content": ("知识访问权限已变化或原修订不可核验，该回答暂不可查看。" if restricted and m.role == 'assistant'
                         and (m.id not in visible or (m.model == "fallback-echo" and m.id not in readable)) else m.content),
             "citations": m.citations if not restricted or (m.id in visible and m.id in readable) else [], "model": m.model,
             "token": m.token, "latency_ms": m.latency_ms,

@@ -1,14 +1,15 @@
 openapi: 3.1.0
 info:
-  title: KnowSea 受权知识检索（草案，未部署）
-  version: 0.1.0-draft
+  title: KnowSea 单域知识服务（本地试点）
+  version: 1.0.0
   description: |
-    K02.1 供接入评审及离线测试，不是已上线服务。示例均为虚构数据。
-    只读、单域、当前有效发布版。员工与应用均须通过服务端验证，不信任正文中的身份。
-    K02.2 待确认：域编码、身份委托协议、返回字段与长度、配额、重试及保留期。
+    员工与应用均经服务端验证，操作与当前权限取交集。仅限本地开发，示例数据均为虚构。
+    每日按应用成功调用次数计量，北京时间零点重置；失败不计量。相同幂等键重新判权，内容改变请使用新键。
+    受控条款模式只返回可核验的当前结论；仅问答身份不返回引用。外部身份联调和生产使用需另行批准。
 paths:
   /open/v1/search:
     post:
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
       operationId: searchKnowledge
       summary: 在当前可阅读的知识中检索片段
       description: |
@@ -131,12 +132,83 @@ paths:
                   value:
                     request_id: req-7ac34e250b
                     error: {code: SERVICE_UNAVAILABLE, message: 服务暂不可用}
+  /open/v1/answers:
+    post:
+      operationId: answerKnowledge
+      summary: 按当前条款单轮问答
+      security: [{delegatedIdentity: []}]
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SearchRequest'}
+      responses:
+        '200':
+          description: 操作成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Answer'}
+        '401': {$ref: '#/paths/~1open~1v1~1search/post/responses/401'}
+        '403': {$ref: '#/paths/~1open~1v1~1search/post/responses/403'}
+        '422': {$ref: '#/paths/~1open~1v1~1search/post/responses/422'}
+        '429': {$ref: '#/paths/~1open~1v1~1search/post/responses/429'}
+        '503': {$ref: '#/paths/~1open~1v1~1search/post/responses/503'}
+  /open/v1/evidence/{ref}:
+    get:
+      operationId: getEvidence
+      summary: 按原引用重验权限及现行版本
+      security: [{delegatedIdentity: []}]
+      parameters:
+        - name: ref
+          in: path
+          required: true
+          schema: {type: string, pattern: '^ev_[A-Za-z0-9_-]{16,64}$'}
+        - $ref: '#/components/parameters/Idempotency'
+      responses:
+        '200':
+          description: 操作成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Evidence'}
+        '401': {$ref: '#/paths/~1open~1v1~1search/post/responses/401'}
+        '403': {$ref: '#/paths/~1open~1v1~1search/post/responses/403'}
+        '422': {$ref: '#/paths/~1open~1v1~1search/post/responses/422'}
+        '429': {$ref: '#/paths/~1open~1v1~1search/post/responses/429'}
+        '503': {$ref: '#/paths/~1open~1v1~1search/post/responses/503'}
+  /open/v1/feedback:
+    post:
+      operationId: submitFeedback
+      summary: 反馈仅进入人工复核，同一原调用与事件号去重
+      security: [{delegatedIdentity: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Feedback'}
+      responses:
+        '200':
+          description: 操作成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Accepted'}
+        '401': {$ref: '#/paths/~1open~1v1~1search/post/responses/401'}
+        '403': {$ref: '#/paths/~1open~1v1~1search/post/responses/403'}
+        '422': {$ref: '#/paths/~1open~1v1~1search/post/responses/422'}
+        '429': {$ref: '#/paths/~1open~1v1~1search/post/responses/429'}
+        '503': {$ref: '#/paths/~1open~1v1~1search/post/responses/503'}
 components:
+  parameters:
+    Idempotency:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
   securitySchemes:
     delegatedIdentity:
       type: http
       scheme: bearer
-      description: 仅占位，须能验证应用及其受托员工。实际协议待 K02.2 联调，不等同于工作台登录令牌。
+      description: 本地应用与员工短时委托，有效期 600 秒。不是工作台令牌。
   schemas:
     SearchRequest:
       type: object
@@ -180,7 +252,7 @@ components:
         ref:
           type: string
           pattern: '^ev_[A-Za-z0-9_-]{16,64}$'
-          description: 本次返回的不透明引用，不是内部主键或访问凭证。暂不支持历史快照或凭此回看。
+          description: 本次返回的不透明引用，不是内部主键或访问凭证。仅原应用与员工可在权限和修订仍有效时回看。
         title: {type: string, pattern: '\S', description: 允许展示的文档标题}
         version: {type: string, pattern: '\S', description: 当前发布版本}
         page: {type: integer, minimum: 1, description: 原文页码，从 1 开始；无法定位时省略}
@@ -200,3 +272,43 @@ components:
           properties:
             code: {type: string}
             message: {type: string}
+    Answer:
+      type: object
+      additionalProperties: false
+      required: [request_id, outcome, answer, citations]
+      properties:
+        request_id: {$ref: '#/components/schemas/RequestId'}
+        outcome: {enum: [answered, insufficient, clarify, conflict]}
+        answer: {type: string, minLength: 1}
+        citations:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [ref, title, version]
+            properties:
+              ref: {type: string, pattern: '^ev_[A-Za-z0-9_-]{16,64}$'}
+              title: {type: string, minLength: 1}
+              version: {type: string, minLength: 1}
+    Evidence:
+      type: object
+      additionalProperties: false
+      required: [request_id, evidence]
+      properties:
+        request_id: {$ref: '#/components/schemas/RequestId'}
+        evidence: {$ref: '#/components/schemas/ReadableSnippet'}
+    Feedback:
+      type: object
+      additionalProperties: false
+      required: [request_id, event_id, kind]
+      properties:
+        request_id: {$ref: '#/components/schemas/RequestId'}
+        event_id: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+        kind: {enum: [like, dislike, miss, correct]}
+    Accepted:
+      type: object
+      additionalProperties: false
+      required: [request_id, accepted]
+      properties:
+        request_id: {$ref: '#/components/schemas/RequestId'}
+        accepted: {const: true}

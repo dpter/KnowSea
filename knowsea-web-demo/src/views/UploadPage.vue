@@ -83,7 +83,7 @@ let taskView = 0
 const stageLabels: Record<string, string> = {
   queued: '排队中', validating: '校验原件', parsing: '解析文档',
   image_enrichment: '图片增强', chunking: '切分文档', embedding: '生成向量',
-  indexing: '写入索引', publishing: '发布文档', ready: '入库完成',
+  indexing: '写入索引', publishing: '发布文档', review: '待审核', rejected: '已驳回', inactive: '已停用', superseded: '已作废', ready: '入库完成',
 }
 const stageLabel = (stage: string) => stageLabels[stage] || stage
 const jobRunning = (job: IngestJob) => ['queued', 'running'].includes(job.status)
@@ -119,7 +119,7 @@ function shortHash(hash?: string | null): string {
 function docStatus(status: string): string {
   const map: Record<string, string> = {
     uploaded: '待处理', parsing: '解析中', reprocessing: '处理中',
-    ready: '已入库', failed: '失败', expired: '已过期',
+    review: '待审核', rejected: '已驳回', inactive: '已停用', superseded: '已作废', ready: '已入库', failed: '失败', expired: '已过期',
   }
   return map[status] || status
 }
@@ -135,7 +135,8 @@ function formatBytes(bytes?: number | null): string {
 function recentStatus(row: {
   status: string; job_status?: string | null; job_stage?: string | null;
 }): string {
-  if (row.job_status === 'success') return '已入库'
+  if (row.job_status === 'success' && ['rejected', 'superseded', 'inactive'].includes(row.status)) return docStatus(row.status)
+  if (row.job_status === 'success') return row.job_stage === 'review' ? '待审核' : '已入库'
   if (row.job_status === 'failed' || row.job_status === 'cancelled') return '失败'
   if (row.job_status === 'running') return stageLabel(row.job_stage || '')
   if (row.job_status === 'queued') return '排队中'
@@ -260,7 +261,7 @@ function pollJob(item: QueueItem) {
       const job = await documentApi.getJob(jobId!)
       if (disposed || item.jobId !== jobId || !pollTimers.has(item.id)) return
       if (job.status === 'success') {
-        item.status = '已入库'
+        item.status = job.stage === 'review' ? '待审核' : '已入库'
         item.error = undefined
         stopPolling(item.id)
         await loadRecent()
@@ -543,7 +544,7 @@ onBeforeUnmount(() => {
           </el-tabs>
           <div class="ingest-task-footer">
             <span class="ingest-task-id">任务 ID：{{ task.id }}</span>
-            <el-button v-if="task.status === 'success' && task.document_id" type="primary" size="small"
+            <el-button v-if="task.status === 'success' && task.stage === 'ready' && task.document_id" type="primary" size="small"
               @click="taskVisible = false; openResult(task.document_id, taskTitle)">查看已发布切片</el-button>
           </div>
         </template>

@@ -4,7 +4,7 @@ import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { User, Lock, View, Hide, ArrowRight } from '@element-plus/icons-vue'
 import { auth } from '@/stores/auth'
-import { homePath } from '@/data/menu'
+import { landing } from '@/stores/navigation'
 
 const router = useRouter()
 const route = useRoute()
@@ -28,7 +28,7 @@ function handleLogin() {
       else localStorage.removeItem('knowsea_account')
       ElMessage.success('登录成功，欢迎使用知海 KnowSea')
       const redirect = route.query.redirect as string
-      router.push(redirect && redirect.startsWith('/') ? redirect : homePath)
+      router.push(redirect && redirect.startsWith('/') ? redirect : landing())
     } catch (e: any) {
       ElMessage.error(e?.message || '登录失败，请检查账号密码或确认后端已启动')
     } finally {
@@ -46,7 +46,7 @@ function handleLogin() {
           <span class="logo-mark">知</span>
           <span class="logo-text">知海 <em>KnowSea</em></span>
         </div>
-        <div class="brand-tagline">企业级 RAG 知识库平台</div>
+        <div class="brand-tagline">企业级 AI 知识底座</div>
       </div>
       <div class="brand-center">
         <h2>让企业知识<br />真正被找到、被信任、被沉淀</h2>
@@ -64,7 +64,7 @@ function handleLogin() {
     <div class="login-panel">
       <div class="login-card">
         <div class="login-title">欢迎回来</div>
-        <div class="login-subtitle">登录管理控制台，开始探索知海知识库</div>
+        <div class="login-subtitle">登录知海，访问已授权的知识服务</div>
         <el-form ref="formRef" :model="form" :rules="rules" label-position="top" size="large" @keyup.enter="handleLogin">
           <el-form-item label="账号" prop="username">
             <el-input v-model="form.username" placeholder="请输入账号" :prefix-icon="User" autocomplete="username" />

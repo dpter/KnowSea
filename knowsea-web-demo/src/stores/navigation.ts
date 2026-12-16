@@ -1,10 +1,15 @@
 import { auth, can, hasResource } from './auth'
-import { flatRoutes, homePath } from '@/data/menu'
+import { flatRoutes, homePath, menuGroups, platformPath } from '@/data/menu'
 
 export function allowed(path: string) {
   if (path === homePath) return can('overview')
   // 无业务视图且未绑定实时数据的配置页不作为可操作菜单开放。
-  if (!flatRoutes.some(r => r.path === path && r.view)) return false
+  const view = flatRoutes.find(r => r.path === path)?.view
+  if (!view) return false
+  if (view.startsWith('platform')) {
+    if (!auth.user.value?.platform) return false
+    return view === 'platformReview' ? hasResource('manage') : auth.isAdmin.value
+  }
   if (path === '/scene/chat/library') return hasResource('read')
   if (path === '/scene/chat/history') return true
   if (path.startsWith('/scene/chat/')) return can('ask') || hasResource('ask')
@@ -28,9 +33,20 @@ export function allowed(path: string) {
   if (path.startsWith('/evaluation/feedback/')) return hasResource('review')
   return auth.isAdmin.value
 }
+
+export function visibleMenu(keyword: string, assistant: boolean) {
+  const kw = keyword.trim().toLowerCase()
+  return menuGroups.map(group => ({
+    ...group,
+    pages: group.pages.filter(page => allowed(page.path) && (!assistant || page.path.startsWith('/scene/chat/')) &&
+      (group.title.toLowerCase().includes(kw) || page.title.toLowerCase().includes(kw))),
+  })).filter(group => group.pages.length)
+}
+
 export function landing() {
   return (
     [
+      platformPath,
       homePath,
       '/system/access/users',
       '/model/models/llm',

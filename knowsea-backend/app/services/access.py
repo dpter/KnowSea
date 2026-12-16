@@ -295,7 +295,17 @@ def origins(db, scope, message_ids, action="ask"):
         return {}
     rows = db.scalars(select(MessageOrigin).where(MessageOrigin.message_id.in_(message_ids))).all()
     docs = visible_documents(db, scope, {d for r in rows for d in r.document_ids}, action)
-    return {r.message_id: r.document_ids for r in rows if all(d in docs for d in r.document_ids)}
+    from app.db.platform_schema import platform_enabled
+    current, recorded = {}, {}
+    if docs and platform_enabled():
+        from app.db.platform import Domain, MessageRevision
+        current = dict(db.execute(select(Document.id, Document.active_revision).join(
+            Domain, Domain.kb_id == Document.kb_id).where(Document.id.in_(docs))).all())
+        recorded = {(m.message_id, m.document_id): m.revision for m in db.scalars(
+            select(MessageRevision).where(MessageRevision.message_id.in_(message_ids)))}
+    return {r.message_id: r.document_ids for r in rows if all(d in docs and
+            (d not in current or recorded.get((r.message_id, d)) == current[d] and current[d])
+            for d in r.document_ids)}
 
 
 def reviewable(db, scope, items):

@@ -86,6 +86,7 @@ class DocumentUpdate(BaseModel):
 
 
 class DocumentOut(ORMModel, DocumentBase):
+    requires_review: bool = False
     id: str
     kb_id: str
     status: str
@@ -120,6 +121,7 @@ class RecentUploadOut(BaseModel):
 
 
 class ChunkOut(ORMModel):
+    pending_review: bool = False
     id: str
     document_id: str
     kb_id: str

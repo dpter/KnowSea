@@ -1,5 +1,19 @@
 /** 与后端 app/schemas 对齐的接口类型（练手版先手写，后续可用 openapi-typescript 生成）。 */
 
+export interface PlatformClient { code: string; name: string; quota: number; members: string[]; active: boolean }
+export interface PlatformDomain {
+  code: string; name: string; kb_id: string; active: boolean; answer_mode: 'rag' | 'clauses'
+}
+export interface PlatformStatus {
+  database: string; vector_store: string; open: boolean; answers: boolean; quality_demo: boolean
+  domains: number; applications: number; pending: number; calls: number
+}
+export interface PlatformCatalog {
+  applications: PlatformClient[]; domains: PlatformDomain[]; users: { id: string; name: string }[]
+  grants: { app: string; domain: string; operation: string; valid_to: string }[]
+  open: boolean; answers: boolean
+}
+
 export interface Page<T> {
   items: T[]
   total: number
@@ -49,6 +63,7 @@ export interface KnowledgeBaseInput {
 }
 
 export interface DocumentItem {
+  requires_review?: boolean
   source_type: string
   id: string
   kb_id: string
@@ -158,6 +173,7 @@ export interface InstanceTestResult {
 }
 
 export interface ChunkItem {
+  pending_review?: boolean
   id: string
   document_id: string
   kb_id: string

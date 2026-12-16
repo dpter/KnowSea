@@ -12,7 +12,7 @@ from app.core.errors import APIError, ConflictError
 from app.core.logging_utils import bind_log_context, reset_log_context
 from app.core.utils import new_id
 from app.db.base import SessionLocal
-from app.db.leases import LeaseLost, deadline, heartbeat, renew
+from app.db.leases import LeaseLost, deadline, heartbeat, now, renew
 from app.db.models import Chunk, Document, IngestJob
 from app.db.publication import check_connector_target
 from app.import_process.main_graph import ImportRun, WorkflowError, build_import_graph
@@ -34,7 +34,8 @@ def enqueue(db: Session, document: Document, operator: str | None, job: IngestJo
     if result.rowcount != 1:
         raise ConflictError("该文档已有处理任务", code="DOCUMENT_JOB_ACTIVE")
     if job is None:
-        job = IngestJob(id=ident, document_id=document.id, stage="queued", status="queued",
+        # SQLite 的 CURRENT_TIMESTAMP 只有秒精度，同秒重建不能按随机 ID 猜测最新任务。
+        job = IngestJob(id=ident, document_id=document.id, created_at=now(), stage="queued", status="queued",
                         operator=operator, source_type=document.source_type or "upload")
         db.add(job)
     else:

@@ -12,13 +12,14 @@ from datetime import datetime, timezone
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.core.auth import AccessScope
 from app.core.config import settings
 from app.core.errors import ConflictError
 from app.db.models import Chunk, Document
 from app.integrations.vectorstores import get_vector_store
 from app.lm.embedding import generate_embeddings
 from app.services import profiles
-from app.services.access import published_document
+from app.services.access import event, published_document
 from app.services.chunk_quality import build_search_text, score_chunk
 
 logger = logging.getLogger("knowsea.chunk_edit")
@@ -42,7 +43,7 @@ def _embed(chunk: Chunk, profile) -> dict:
 
 
 def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
-                 operator: str | None) -> Chunk:
+                 scope: AccessScope) -> Chunk:
     """修改正文并重新向量化。
 
     返回的切片 vector_status 为 failed 时表示正文已保存、但向量没有更新成功，
@@ -54,10 +55,14 @@ def update_chunk(db: Session, chunk: Chunk, document: Document, content: str,
         raise ConflictError("只有已发布的切片才能编辑", code="CHUNK_NOT_PUBLISHED")
 
     body = content.strip()
+    from app.services.publications import managed, stage_edit
+    if managed(db, document.kb_id):
+        return stage_edit(db, chunk, document, body, scope)
+    event(db, scope.user_id, 'chunk.update', chunk.id)
     chunk.content = body
     chunk.search_text = build_search_text(document.title, chunk.section_path, chunk.retrieval_note, body)
     chunk.quality_score = score_chunk(body, chunk.section_path, chunk.retrieval_note)
-    chunk.edited_by = operator or "anonymous"
+    chunk.edited_by = scope.username or scope.user_id
     chunk.edited_at = datetime.now(timezone.utc).replace(tzinfo=None)
     profiles.note_write(db)
     chunk.vector_status = "pending"

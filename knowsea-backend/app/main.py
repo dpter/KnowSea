@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import __version__
 from app.api.health import router as health_router
 from app.api.router import api_router
+from app.api.platform_open import router as open_router
 from app.core.config import settings
 from app.core.errors import (
     APIError,
@@ -82,7 +83,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if any(maintenance.values()):
         logger.info("启动维护完成：%s", maintenance)
     # 预热向量与重排模型：首问从 11s 降到 300ms 以内
-    threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
+    if settings.vector_store == 'milvus' or settings.rerank_enabled:
+        threading.Thread(target=_warmup_models, name="model-warmup", daemon=True).start()
     from app.services.evaluation_jobs import run_worker
     from app.services.sync_scheduler import run_scheduler
 
@@ -125,7 +127,7 @@ def _warmup_models() -> None:
 app = FastAPI(
     title=settings.app_name,
     version=__version__,
-    description="企业级 RAG 知识库平台 · 练手版 API 骨架",
+    description="KnowSea 企业级 AI 知识底座",
     lifespan=lifespan,
     debug=settings.debug,
     # 统一给响应中的 UTC 时间加时区标记，避免前端按本地时间误读
@@ -162,7 +164,8 @@ async def request_id_middleware(request: Request, call_next):
         status_code = response.status_code if response is not None else 500
         logger.info(
             "%s %s -> %s (%dms) [request_id=%s]",
-            request.method, request.url.path, status_code,
+            request.method, ("/open/v1/evidence/{ref}" if request.url.path.startswith("/open/v1/evidence/")
+                             else request.url.path), status_code,
             elapsed_ms, request.state.request_id,
         )
         if response is not None:
@@ -177,6 +180,7 @@ app.add_exception_handler(Exception, unhandled_error_handler)
 
 # 健康检查不放版本前缀，方便容器 / 网关探活
 app.include_router(health_router)
+app.include_router(open_router)
 
 # 业务路由统一带 /api/v1
 app.include_router(api_router, prefix=settings.api_prefix)

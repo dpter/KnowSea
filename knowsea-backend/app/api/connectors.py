@@ -117,7 +117,11 @@ def create_connector(
     require(scope,'connectors',payload.kb_id)
     if payload.security_level not in LEVELS or (scope.security_levels is not None and payload.security_level not in scope.security_levels):
         raise ForbiddenError()
+    from app.services.publications import managed
+    db.get(KnowledgeBase, payload.kb_id, with_for_update=True, populate_existing=True)
     connectors.ensure_knowledge_base(db, payload.kb_id)
+    if managed(db, payload.kb_id, lock=True):
+        raise ConflictError('受控知识域请通过文件上传和审核发布，不支持连接器直接同步')
     connectors.resolve_path(payload.path)
     item = Connector(
         id=new_id("conn", 16), name=payload.name.strip(), kind="local_dir", kb_id=payload.kb_id,

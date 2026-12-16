@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>来料检验 · 质量工作台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f7;color:#163445;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}header{background:#113946;color:white;padding:18px max(6%,calc((100vw - 940px)/2));display:flex;align-items:center;gap:18px}header b{letter-spacing:2px}header span{margin-left:auto;color:#afe1da}main{max-width:990px;margin:42px auto;padding:0 24px}h1{font-size:30px;margin:8px 0}small,p{color:#516b79}section{padding:24px;background:white;border:1px solid #dce5e9;border-radius:14px;margin-top:20px}form,.row{display:flex;flex-wrap:wrap;align-items:end;gap:14px}label{flex:1;min-width:140px}input,button{font:inherit;border-radius:7px;padding:9px 15px}input{width:100%;display:block;border:1px solid #bbced6;margin-top:6px;color:inherit}button{cursor:pointer;background:#007568;color:white;border:1px solid #007568}button.secondary{background:white;color:#007568}button:disabled{opacity:.55;cursor:default}article{margin:14px 0;padding:16px;background:#f3f8f8;border-left:3px solid #007568;overflow-wrap:anywhere;white-space:pre-wrap}#notice{color:#994111}#out{font-size:17px}#result:empty{display:none}hr{border:0;border-bottom:1px solid #dce5e9;margin:20px 0}#query{flex:1;min-width:230px}fieldset{margin:0;border:0;padding:0;min-width:0}
+</style></head><body>
+<header><b>QMS　/　质量工作台</b><span>本地联调 · 虚构规程</span></header>
+<main><small>质量管理　/　来料检验</small><h1>核对检验标准</h1><p>仅查询当前有效的检验规程，不作合格判定。换版或撤回后请重新查询。</p>
+<fieldset id="controls"><section><form id="identity">
+<label>应用编码<input id="app" required value="qms" pattern="[a-z][a-z0-9_]{0,31}"></label>
+<label>员工账号<input id="user" required autocomplete="username"></label>
+<label>员工密码<input id="password" type="password" required autocomplete="current-password"></label>
+<button>获取临时委托</button></form><div id="connected" hidden><strong id="member"></strong>　<button class="secondary" id="exit">退出</button></div></section>
+<section id="work" hidden><form id="ask"><label style="max-width:160px">知识域<input id="domain" required value="quality"></label>
+<label style="flex:3">问题<input id="query" required maxlength="512" value="AX10来料抽检数量是多少？"></label>
+<button class="secondary" value="search">查依据</button><button value="answers">提问</button></form></section>
+<p id="notice" role="status"></p><section id="result"></section></fieldset></main>
+<script type="module" src="/quality.js"></script></body></html>

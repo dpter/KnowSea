@@ -562,8 +562,11 @@ def document_source(document_id: str, db: Session = Depends(get_db), scope: Acce
 @doc_router.get("/{document_id}/versions", response_model=list[DocumentOut])
 def document_versions(document_id: str, db: Session = Depends(get_db), scope: AccessScope = Depends(current_scope)):
     doc = _load_document(db, scope, document_id)
-    return db.scalars(select(Document).where(_family(db, doc), Document.status != 'deleted', *conditions(scope))
-                      .order_by(Document.created_at.desc(), Document.id.desc())).all()
+    from app.services.publications import managed
+    reviewed = managed(db, doc.kb_id)
+    versions = db.scalars(select(Document).where(_family(db, doc), Document.status != 'deleted', *conditions(scope))
+                          .order_by(Document.created_at.desc(), Document.id.desc())).all()
+    return [DocumentOut.model_validate(v).model_copy(update={'requires_review': reviewed}) for v in versions]
 
 
 @doc_router.post("/{document_id}/versions", status_code=202, response_model=JobOut)
@@ -624,6 +627,9 @@ def update_document(
 ):
     doc = _load_document(db, scope, document_id)
     require(scope, 'manage' if payload.status in ('deleted', 'ready') else 'edit', doc.kb_id)
+    from app.services.publications import managed
+    if managed(db, doc.kb_id) and {'status', 'version', 'title', 'valid_to'} & payload.model_fields_set:
+        raise ConflictError('受控文档请通过上传新版、审核发布或撤回操作变更')
     if "status" in payload.model_fields_set:
         _transition(db, scope, doc, payload.status)
     if "version" in payload.model_fields_set and db.get(UploadVersion, doc.id):
@@ -779,6 +785,10 @@ _ISSUES = {
 
 def _chunk_query(stmt, scope, keyword, kb_id, document_id, governance):
     stmt = _apply_scope(stmt, scope, Chunk.kb_id)
+    from app.db.platform_schema import platform_enabled
+    if platform_enabled():
+        from app.db.platform import Domain
+        stmt = stmt.where(or_(Document.kb_id.not_in(select(Domain.kb_id)), published_chunk()))
     if governance:
         # 只治理有效文档的当前版本；向量失败的切片不参与召回，但必须能被修复。
         stmt = stmt.where(*conditions(scope, "chunk"), published_document(),
@@ -840,9 +850,9 @@ def update_chunk_content(
         raise NotFoundError("chunk", chunk_id)
     document = _load_document(db, scope, chunk.document_id)
     require(scope,'chunk',document.kb_id)
-    event(db,scope.user_id,'chunk.update',chunk.id)
-    updated = update_chunk(db, chunk, document, payload.content, scope.username or scope.user_id)
-    return _chunk_out(updated)
+    updated = update_chunk(db, chunk, document, payload.content, scope)
+    from app.services.publications import managed
+    return _chunk_out(updated).model_copy(update={'pending_review': managed(db, document.kb_id)})
 
 
 @chunk_router.post("/chunks/{chunk_id}/retry-vector", response_model=ChunkOut, summary="重试当前版本的失败向量")
@@ -913,8 +923,12 @@ def list_all_documents(
     rows = db.execute(stmt.order_by(Document.updated_at.desc(), Document.id)
                       .offset((page - 1) * size).limit(size)).all()
     items = []
+    from app.db.platform import Domain
+    from app.db.platform_schema import platform_enabled
+    controlled = set(db.scalars(select(Domain.kb_id))) if platform_enabled() else set()
     for doc, kb_name in rows:
         out = DocumentOut.model_validate(doc).model_dump()
+        out['requires_review'] = doc.kb_id in controlled
         out["kb_name"] = kb_name
         items.append(out)
     return Page(items=items, total=total, page=page, size=size)

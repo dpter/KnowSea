@@ -309,6 +309,8 @@ class ImportRun:
             raise WorkflowError("INDEX_INCOMPLETE", "索引不完整，无法发布")
         renew(self.db, IngestJob, self.job.id, self.revision)
         # 只淘汰上个已发布版本；其他批次的暂存切片由对应的回收器处理。
+        from app.services.publications import managed, stage
+        review = managed(self.db, self.document.kb_id, lock=True)
         old_filter = (Chunk.document_id == self.document.id,
                       Chunk.ingest_revision == self.document.active_revision)
         old_ids = list(self.db.scalars(select(Chunk.id).where(*old_filter)))
@@ -323,15 +325,29 @@ class ImportRun:
         ))
         if updated.rowcount != state["chunk_count"]:
             raise WorkflowError("PUBLISH_INCOMPLETE", "待发布切片数量与预期不符")
-        retire_connector_versions(self.db, self.document)
-        current = self.db.execute(update(Document).where(Document.id == self.document.id,
-            Document.active_job_id == self.job.id).values(active_revision=self.revision,
-            active_job_id=None, status="ready", chunk_count=state["chunk_count"]))
-        if current.rowcount != 1:
-            raise ConflictError("任务已不再持有该文档", code="JOB_NOT_ACTIVE")
-        self.db.execute(delete(Chunk).where(*old_filter))
-        message = f"已发布 {state['chunk_count']} 个切片，可在知识库中检索"
-        self.record_stage("ready", message)
+        if review:
+            owned = self.db.execute(update(Document).where(Document.id == self.document.id,
+                Document.active_job_id == self.job.id).values(active_job_id=None))
+            if owned.rowcount != 1:
+                raise ConflictError("任务已不再持有该文档", code="JOB_NOT_ACTIVE")
+            self.db.refresh(self.document)
+            if self.document.source_type != "upload":
+                raise ConflictError("受控知识域仅支持审核上传的文档")
+            stage(self.db, self.document, self.revision, self.job.operator,
+                  "reingest" if self.document.active_revision else "upload", state["chunk_count"])
+            self.document.active_job_id = None
+            message = "索引完成，待知识负责人审核发布"
+            old_ids = []
+        else:
+            retire_connector_versions(self.db, self.document)
+            current = self.db.execute(update(Document).where(Document.id == self.document.id,
+                Document.active_job_id == self.job.id).values(active_revision=self.revision,
+                active_job_id=None, status="ready", chunk_count=state["chunk_count"]))
+            if current.rowcount != 1:
+                raise ConflictError("任务已不再持有该文档", code="JOB_NOT_ACTIVE")
+            self.db.execute(delete(Chunk).where(*old_filter))
+            message = f"已发布 {state['chunk_count']} 个切片，可在知识库中检索"
+        self.record_stage("review" if review else "ready", message)
         self.job.status = "success"
         self.job.lease_expires_at = None
         self.job.duration_ms = int(self.job.stage_history[-1]["elapsed_ms"])

@@ -102,7 +102,9 @@ async function saveEditor() {
   try {
     const saved = await documentApi.updateChunk(editor.row.id, { content: editor.content })
     editor.visible = false
-    if (saved.vector_status === 'ready') {
+    if (saved.pending_review) {
+      ElMessage.success('已提交修订，审核通过前继续使用原文')
+    } else if (saved.vector_status === 'ready') {
       ElMessage.success('切片已保存，并已重新向量化')
     } else {
       ElMessage.warning('正文已保存，但向量更新失败：请到质量校验重试，恢复前不参与检索')
@@ -229,7 +231,7 @@ onMounted(() => {
       </div>
       <el-input v-model="editor.content" type="textarea" :rows="10" maxlength="8000" show-word-limit />
       <p class="edit-hint">
-        保存后会重算质量分，并只对这一片重新向量化，检索立即生效。文档重新入库时，这里的内容会被解析结果覆盖。
+        受控知识域内的切片编辑后需审核发布，普通库按原流程更新索引。重新入库会按原件重新解析正文。
       </p>
       <template #footer>
         <el-button @click="editor.visible = false">取消</el-button>
